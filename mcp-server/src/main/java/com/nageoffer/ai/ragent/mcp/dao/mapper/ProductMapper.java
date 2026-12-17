@@ -61,6 +61,10 @@ public interface ProductMapper extends BaseMapper<ProductDO> {
                            <if test="maxPrice != null"> AND price &lt;= #{maxPrice}</if>
                            GROUP BY spu_code) a ON a.spu_code = p.spu_code
             WHERE p.status = '在售'
+            <if test="excludeInEar">
+              AND (p.category &lt;&gt; '耳机音频' OR coalesce(p.specs->>'佩戴方式',p.specs->>'佩戴类型',
+                   p.sub_category) IN ('半入耳式','头戴式','开放式','耳挂式','骨传导'))
+            </if>
             <if test="category != null"> AND p.category = #{category}</if>
             <if test="keyword != null">
               AND (p.name ILIKE '%' || #{keyword} || '%' OR p.sub_category ILIKE '%' || #{keyword} || '%'
@@ -72,7 +76,7 @@ public interface ProductMapper extends BaseMapper<ProductDO> {
             </foreach>
             ORDER BY CASE WHEN p.category = '配件' THEN 1 ELSE 0 END,
                      a.min_price <if test="priceDesc">DESC</if><if test="!priceDesc">ASC</if>, p.spu_code
-            LIMIT #{limit}
+            LIMIT #{limit} OFFSET #{offset}
             </script>
             """)
     List<ProductSummaryResult> selectSummaries(@Param("category") String category,
@@ -81,5 +85,7 @@ public interface ProductMapper extends BaseMapper<ProductDO> {
                                                @Param("minPrice") BigDecimal minPrice,
                                                @Param("maxPrice") BigDecimal maxPrice,
                                                @Param("priceDesc") boolean priceDesc,
-                                               @Param("limit") int limit);
+                                               @Param("limit") int limit,
+                                               @Param("offset") int offset,
+                                               @Param("excludeInEar") boolean excludeInEar);
 }

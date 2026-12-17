@@ -97,6 +97,7 @@ public class BitProductSearchMcpExecutor {
                 .optional(string("sort", "排序：price_asc 价格升序、price_desc 价格降序")
                         .options(SORTS)
                         .defaultTo("price_asc"))
+                .optional(integer("offset", "按款搜索的起始位置，从 0 开始，翻页时沿用原筛选条件"))
                 .optional(integer("limit", "返回条数，默认 10，最多 20")
                         .defaultTo(DEFAULT_LIMIT))
                 .build();
@@ -127,13 +128,23 @@ public class BitProductSearchMcpExecutor {
                     BitToolSupport.limit(MapUtil.getInt(args, "limit"), DEFAULT_LIMIT, MAX_LIMIT)
             );
 
-            String result = criteria.bySku() ? renderSkus(criteria, querySkus(criteria))
-                    : renderSpus(criteria, querySpus(criteria));
+            int offset = Math.max(0, MapUtil.getInt(args, "offset", 0));
+            boolean exclude = request.meta() != null &&
+                    Boolean.TRUE.equals(request.meta().get("com.nageoffer.ragent/excludeInEar"));
+            var skus = criteria.bySku() ? querySkus(criteria) : List.<SkuDetailResult>of();
+            var spus = criteria.bySku() ? List.<ProductSummaryResult>of() : querySpus(criteria, offset, exclude);
+            String result = criteria.bySku() ? renderSkus(criteria, skus) : renderSpus(criteria, spus);
+            var items = criteria.bySku() ? skus.stream().limit(MAX_SKU_DETAIL).toList() : spus;
+            Map<String,Object> page = Map.of("items", items, "currency", "CNY",
+                    "level", criteria.bySku() ? "SKU" : "SPU", "criteria", criteria,
+                    "offset", criteria.bySku() ? 0 : offset, "excludeInEar", exclude,
+                    "hasMore", criteria.bySku() ? skus.size() > MAX_SKU_DETAIL
+                            : !spus.isEmpty() && spus.get(0).getTotal() > offset + spus.size());
 
             log.info("MCP 工具调用完成, toolId={}, spuCodes={}, skuCodes={}, category={}, keyword={}, elapsed={}ms",
                     TOOL_ID, criteria.spuCodes(), criteria.skuCodes(), criteria.category(), criteria.keyword(),
                     System.currentTimeMillis() - startMs);
-            return McpToolResults.success(result);
+            return CallToolResult.builder().isError(false).addTextContent(result).structuredContent(page).build();
         } catch (Exception e) {
             log.error("MCP 工具调用失败, toolId={}, elapsed={}ms",
                     TOOL_ID, System.currentTimeMillis() - startMs, e);
@@ -146,10 +157,10 @@ public class BitProductSearchMcpExecutor {
                 "price_desc".equals(criteria.sort()), MAX_SKU_DETAIL + 1);
     }
 
-    private List<ProductSummaryResult> querySpus(Criteria criteria) {
+    private List<ProductSummaryResult> querySpus(Criteria criteria, int offset, boolean exclude) {
         return productMapper.selectSummaries(criteria.category(), criteria.keyword(), criteria.tags(),
                 criteria.minPrice(), criteria.maxPrice(),
-                "price_desc".equals(criteria.sort()), criteria.limit());
+                "price_desc".equals(criteria.sort()), criteria.limit(), offset, exclude);
     }
 
     private String renderSpus(Criteria criteria, List<ProductSummaryResult> spus) {
