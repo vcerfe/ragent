@@ -1034,3 +1034,90 @@ COMMENT ON COLUMN t_agent_memory_cursor.user_id IS '用户ID';
 COMMENT ON COLUMN t_agent_memory_cursor.last_message_id IS '已整理到的最后一条用户消息ID，之后的用户消息待整理；NULL 表示从该用户第一条消息开始';
 COMMENT ON COLUMN t_agent_memory_cursor.create_time IS '首次纳入长期记忆的时刻';
 COMMENT ON COLUMN t_agent_memory_cursor.update_time IS '最近一次推进游标的时刻';
+
+-- 会话内的工作进度与历史观察独立于 AgentScope 状态。
+ALTER TABLE t_agent_conversation ADD COLUMN active_work_id varchar(20),
+    ADD COLUMN run_epoch bigint NOT NULL DEFAULT 0,
+    ADD COLUMN context_usage jsonb,
+    ADD COLUMN batch_number integer NOT NULL DEFAULT 0;
+ALTER TABLE t_agent_message ADD COLUMN run_id varchar(20), ADD COLUMN work_id varchar(20);
+CREATE UNIQUE INDEX uk_agent_assistant_run ON t_agent_message(user_id,conversation_id,run_id)
+    WHERE role='assistant' AND run_id IS NOT NULL;
+CREATE TABLE t_agent_working_state (
+    user_id varchar(20) NOT NULL, conversation_id varchar(20) NOT NULL, work_id varchar(20) NOT NULL,
+    revision bigint NOT NULL, source_id varchar(20) NOT NULL, progress jsonb NOT NULL,
+    PRIMARY KEY(user_id,conversation_id,work_id)
+);
+CREATE TABLE t_agent_context_evidence (
+    id varchar(20) PRIMARY KEY, user_id varchar(20) NOT NULL, conversation_id varchar(20) NOT NULL,
+    work_id varchar(20) NOT NULL, run_id varchar(20) NOT NULL, call_id text NOT NULL,
+    observed_at timestamptz NOT NULL DEFAULT now(), body jsonb NOT NULL, digest text NOT NULL,
+    UNIQUE(user_id,conversation_id,run_id,call_id)
+);
+CREATE TABLE t_agent_evidence_read (
+    evidence_id varchar(20) REFERENCES t_agent_context_evidence ON DELETE CASCADE,
+    output_digest text NOT NULL, run_id varchar(20) NOT NULL, read_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY(evidence_id,output_digest)
+);
+CREATE TABLE t_agent_display_batch (
+    user_id varchar(20) NOT NULL, conversation_id varchar(20) NOT NULL, work_id varchar(20) NOT NULL,
+    batch_number integer NOT NULL, message_id varchar(20) UNIQUE NOT NULL, items jsonb NOT NULL,
+    PRIMARY KEY(user_id,conversation_id,batch_number)
+);
+ALTER TABLE t_agent_context_compaction ADD COLUMN compaction_id varchar(20) UNIQUE,
+    ADD COLUMN sources jsonb;
+ALTER TABLE t_agent_memory ADD COLUMN approval_state text NOT NULL DEFAULT 'REVIEW_REQUIRED',
+    ADD COLUMN kind text, ADD COLUMN scope text, ADD COLUMN topic text,
+    ADD COLUMN version bigint NOT NULL DEFAULT 1, ADD COLUMN digest text;
+ALTER TABLE t_agent_memory_cursor ADD COLUMN memory_revision bigint NOT NULL DEFAULT 0;
+CREATE TABLE t_agent_memory_proposal (
+    id varchar(20) PRIMARY KEY, user_id varchar(20) NOT NULL, conversation_id varchar(20),
+    source_key text NOT NULL, source_id varchar(20), origin varchar(16) NOT NULL,
+    source_start integer, source_length integer, source_digest text,
+    action text NOT NULL, target_id varchar(20), target_version bigint,
+    content varchar(500), kind text NOT NULL, scope text NOT NULL, topic text NOT NULL,
+    status text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE(user_id,source_key)
+);
+CREATE TABLE t_agent_memory_audit (
+    user_id varchar(20) NOT NULL, request_id text NOT NULL, operation text NOT NULL,
+    fingerprint text NOT NULL, fact_id varchar(20), version bigint, topic text NOT NULL,
+    cutoff varchar(20), created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY(user_id,request_id)
+);
+CREATE INDEX idx_agent_memory_revoked ON t_agent_memory_audit(user_id,topic,cutoff) WHERE cutoff IS NOT NULL;
+CREATE TABLE t_agent_memory_embedding (
+    fact_id varchar(20) REFERENCES t_agent_memory ON DELETE CASCADE,
+    user_id varchar(20) NOT NULL, version bigint NOT NULL, space text NOT NULL, digest text NOT NULL,
+    embedding vector(1536) NOT NULL,
+    PRIMARY KEY(fact_id,space)
+);
+CREATE INDEX idx_agent_embedding_scope ON t_agent_memory_embedding(user_id,space);
+-- 老数据必须逐条确认后才能参与召回。已有游标保持原值。
+INSERT INTO t_agent_memory_proposal(id,user_id,source_key,source_id,origin,action,target_id,
+    target_version,content,kind,scope,topic,status)
+SELECT m.id,m.user_id,'review:'||m.id,m.source_message_id,'REVIEW','UPDATE',m.id,
+    m.version,m.content,CASE WHEN m.content ~ '不接受|不要|拒绝|不喜欢' THEN 'AVOID' ELSE 'FACT' END,
+    CASE WHEN m.content ~ '耳机|入耳' THEN '耳机' ELSE '通用' END,
+    CASE WHEN m.content LIKE '%半入耳%' THEN '耳机/半入耳式'
+         WHEN m.content LIKE '%入耳%' THEN '耳机/入耳式'
+         ELSE (CASE WHEN m.content LIKE '%耳机%' THEN '耳机/' ELSE '通用/' END)
+           || regexp_replace(m.content,'[[:space:]，。！]','','g') END,'PENDING'
+FROM t_agent_memory m WHERE m.invalid_at IS NULL;
+UPDATE t_agent_memory_proposal p SET conversation_id=m.conversation_id FROM t_agent_message m
+WHERE p.user_id=m.user_id AND p.source_id=m.id AND m.deleted=0;
+-- 逻辑删除和物理删除共用清理事务。已确认的个人事实独立管理。
+CREATE FUNCTION agent_clear_context() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP='DELETE' OR NEW.deleted=1 THEN
+        DELETE FROM t_agent_display_batch WHERE user_id=OLD.user_id AND conversation_id=OLD.conversation_id;
+        DELETE FROM t_agent_context_evidence WHERE user_id=OLD.user_id AND conversation_id=OLD.conversation_id;
+        DELETE FROM t_agent_working_state WHERE user_id=OLD.user_id AND conversation_id=OLD.conversation_id;
+        DELETE FROM t_agent_context_compaction WHERE user_id=OLD.user_id AND conversation_id=OLD.conversation_id;
+        UPDATE t_agent_memory_proposal SET status='SUPERSEDED',content=NULL
+            WHERE user_id=OLD.user_id AND conversation_id=OLD.conversation_id AND status='PENDING';
+    END IF;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER agent_clear_context_on_delete AFTER DELETE OR UPDATE OF deleted ON t_agent_conversation
+    FOR EACH ROW EXECUTE FUNCTION agent_clear_context();
