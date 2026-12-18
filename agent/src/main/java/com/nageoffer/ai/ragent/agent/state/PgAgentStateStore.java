@@ -19,6 +19,7 @@ package com.nageoffer.ai.ragent.agent.state;
 
 import cn.hutool.core.util.StrUtil;
 import com.nageoffer.ai.ragent.agent.dao.mapper.AgentStateMapper;
+import com.nageoffer.ai.ragent.agent.dao.mapper.AgentContextCompactionMapper;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.State;
@@ -40,9 +41,26 @@ import java.util.Set;
 public class PgAgentStateStore implements AgentStateStore {
 
     private final AgentStateMapper agentStateMapper;
+    private final AgentContextCompactionMapper checkpoints;
 
     @Override
+    @org.springframework.transaction.annotation.Transactional
     public void save(String userId, String sessionId, String key, State value) {
+        if (value instanceof AgentState state && !state.contextMutable().isEmpty()) {
+            var first = state.contextMutable().get(0);
+            var meta = first.getMetadata();
+            if (meta != null && meta.get("runEpoch") instanceof Number epoch) {
+                Long active = checkpoints.lockEpoch(userId,sessionId);
+                if (active == null || active != epoch.longValue()) {
+                    throw new IllegalStateException("拒绝已过期运行保存会话状态");
+                }
+                if ("__compaction_summary__".equals(first.getName()) && meta.containsKey("compactionId")) {
+                    String text = first.getTextContent();
+                    checkpoints.archive(userId,sessionId,text,text.length(),meta,
+                            JsonUtils.getJsonCodec().toJson(meta.get("sources")));
+                }
+            }
+        }
         agentStateMapper.upsert(userId, sessionId, key, JsonUtils.getJsonCodec().toJson(value));
     }
 

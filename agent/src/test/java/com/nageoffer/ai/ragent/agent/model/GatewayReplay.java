@@ -18,6 +18,7 @@
 package com.nageoffer.ai.ragent.agent.model;
 
 import com.nageoffer.ai.ragent.agent.dao.mapper.AgentStateMapper;
+import com.nageoffer.ai.ragent.agent.dao.mapper.AgentContextCompactionMapper;
 import com.nageoffer.ai.ragent.agent.state.PgAgentStateStore;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.RuntimeContext;
@@ -62,7 +63,7 @@ final class GatewayReplay {
                 .toolkit(toolkit())
                 .maxIters(10)
                 .maxRetries(1)
-                .stateStore(new PgAgentStateStore(new MapBackedStateMapper()))
+                .stateStore(new PgAgentStateStore(new MapBackedStateMapper(), org.mockito.Mockito.mock(AgentContextCompactionMapper.class)))
                 .build();
         agent.call("帮我查一下订单 BT20261120001 的快递现在到哪了", context()).block();
         agent.clearStateCache(USER_ID, SESSION_ID);

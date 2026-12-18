@@ -24,6 +24,7 @@ import com.nageoffer.ai.ragent.agent.config.AgentProperties;
 import com.nageoffer.ai.ragent.agent.config.ProductionModels.Gateway;
 import com.nageoffer.ai.ragent.agent.config.ProductionModels;
 import com.nageoffer.ai.ragent.agent.dao.mapper.AgentStateMapper;
+import com.nageoffer.ai.ragent.agent.dao.mapper.AgentContextCompactionMapper;
 import com.nageoffer.ai.ragent.agent.memory.AgentConversationSummarizer;
 import com.nageoffer.ai.ragent.agent.memory.AgentMemoryProperties;
 import com.nageoffer.ai.ragent.rag.core.prompt.AgentPromptResolver;
@@ -197,7 +198,7 @@ class AgentMissingToolResultsTest {
 
         Gateway resumes = new Gateway().thenStream(openAiText());
         ReActAgent second = confirmAgent(ProductionModels.deepseek(resumes), store, executed);
-        ToolUseBlock asking = new PgAgentStateStore(store).get(USER, SESSION, KEY, AgentState.class).orElseThrow()
+        ToolUseBlock asking = new PgAgentStateStore(store, org.mockito.Mockito.mock(AgentContextCompactionMapper.class)).get(USER, SESSION, KEY, AgentState.class).orElseThrow()
                 .contextMutable().get(1).getFirstContentBlock(ToolUseBlock.class);
         second.call(List.of(UserMessage.builder()
                 .metadata(Map.of(Msg.METADATA_CONFIRM_RESULTS, List.of(new ConfirmResult(true, asking))))
@@ -214,7 +215,7 @@ class AgentMissingToolResultsTest {
         toolkit.registerAgentTool(new ConfirmedTool(executed));
         return ReActAgent.builder().name("RagentAI").sysPrompt("你是售后客服").model(model).toolkit(toolkit)
                 .maxIters(10).maxRetries(1).enablePendingToolRecovery(true)
-                .stateStore(new PgAgentStateStore(store)).build();
+                .stateStore(new PgAgentStateStore(store, org.mockito.Mockito.mock(AgentContextCompactionMapper.class))).build();
     }
 
     /**
@@ -292,7 +293,7 @@ class AgentMissingToolResultsTest {
         when(prompts.render(any(), anyMap())).thenReturn("按小节输出会话摘要");
         AgentMemoryProperties memory = new AgentMemoryProperties();
         memory.setContextWindowChars(100_000);
-        List<Msg> material = new PgAgentStateStore(store).get(USER, SESSION, KEY, AgentState.class).orElseThrow().contextMutable();
+        List<Msg> material = new PgAgentStateStore(store, org.mockito.Mockito.mock(AgentContextCompactionMapper.class)).get(USER, SESSION, KEY, AgentState.class).orElseThrow().contextMutable();
         String summary = new AgentConversationSummarizer(model.apply(gateway), properties, prompts, memory)
                 .summarize(material, null, context());
         assertThat(summary).as("摘要要成功").isNotBlank();
@@ -300,7 +301,7 @@ class AgentMissingToolResultsTest {
     }
 
     private static int resultsFor(Store store, String callId) {
-        AgentState state = new PgAgentStateStore(store).get(USER, SESSION, KEY, AgentState.class).orElseThrow();
+        AgentState state = new PgAgentStateStore(store, org.mockito.Mockito.mock(AgentContextCompactionMapper.class)).get(USER, SESSION, KEY, AgentState.class).orElseThrow();
         return (int) state.contextMutable().stream()
                 .flatMap(msg -> msg.getContentBlocks(ToolResultBlock.class).stream())
                 .filter(result -> callId.equals(result.getId()))
@@ -312,7 +313,7 @@ class AgentMissingToolResultsTest {
         toolkit.registerTool(new Tools());
         return ReActAgent.builder().name("RagentAI").sysPrompt("你是售后客服").model(model).toolkit(toolkit)
                 .maxIters(maxIters).maxRetries(1).enablePendingToolRecovery(true)
-                .stateStore(new PgAgentStateStore(store)).build();
+                .stateStore(new PgAgentStateStore(store, org.mockito.Mockito.mock(AgentContextCompactionMapper.class))).build();
     }
 
     private static void assertPaired(SoftAssertions softly, String path, String body,

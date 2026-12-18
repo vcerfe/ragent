@@ -19,6 +19,7 @@ package com.nageoffer.ai.ragent.agent.config;
 
 import cn.hutool.core.util.StrUtil;
 import com.nageoffer.ai.ragent.agent.dao.mapper.AgentStateMapper;
+import com.nageoffer.ai.ragent.agent.dao.mapper.AgentContextCompactionMapper;
 import com.nageoffer.ai.ragent.agent.model.AnthropicMessagesChatModel;
 import com.nageoffer.ai.ragent.agent.model.MiniMaxReasoningFormatter;
 import com.nageoffer.ai.ragent.agent.model.OpenAIStreamCompletionTransport;
@@ -131,7 +132,7 @@ public class AgentEngineConfiguration {
     }
 
     @Bean
-    public PgAgentStateStore agentStateStore(AgentStateMapper agentStateMapper) {
-        return new PgAgentStateStore(agentStateMapper);
+    public PgAgentStateStore agentStateStore(AgentStateMapper agentStateMapper, AgentContextCompactionMapper checkpoints) {
+        return new PgAgentStateStore(agentStateMapper, checkpoints);
     }
 }
