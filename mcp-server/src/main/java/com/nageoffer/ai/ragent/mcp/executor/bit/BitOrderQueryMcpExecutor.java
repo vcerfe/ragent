@@ -116,13 +116,13 @@ public class BitOrderQueryMcpExecutor {
             String orderNo = StrUtil.trimToNull(MapUtil.getStr(args, "orderNo"));
             int months = BitToolSupport.limit(MapUtil.getInt(args, "months"), DEFAULT_MONTHS, MAX_MONTHS);
 
-            String result = orderNo != null
+            CallToolResult result = orderNo != null
                     ? queryDetail(userId, orderNo)
-                    : queryRecent(userId, months);
+                    : McpToolResults.success(queryRecent(userId, months));
 
             log.info("MCP 工具调用完成, toolId={}, orderNo={}, months={}, elapsed={}ms",
                     TOOL_ID, orderNo, months, System.currentTimeMillis() - startMs);
-            return result == null ? BitToolSupport.notFound("订单 " + orderNo) : McpToolResults.success(result);
+            return result == null ? BitToolSupport.notFound("订单 " + orderNo) : result;
         } catch (Exception e) {
             log.error("MCP 工具调用失败, toolId={}, elapsed={}ms",
                     TOOL_ID, System.currentTimeMillis() - startMs, e);
@@ -133,7 +133,7 @@ public class BitOrderQueryMcpExecutor {
     /**
      * 返回 null 表示这一单不存在或不属于当前用户，两种情况在调用方看来必须没有区别
      */
-    private String queryDetail(String userId, String orderNo) {
+    private CallToolResult queryDetail(String userId, String orderNo) {
         OrderDO order = orderMapper.selectByNo(orderNo, userId);
         List<OrderDO> heads = order == null ? List.of() : List.of(order);
         if (heads.isEmpty()) {
@@ -179,7 +179,10 @@ public class BitOrderQueryMcpExecutor {
                 sb.append(notice).append("\n");
             }
         }
-        return sb.toString().trim();
+        var lines = items.stream().map(item -> Map.of("orderNo", head.getOrderNo(),
+                "skuCode", item.getSkuCode(), "status", head.getStatus())).toList();
+        return CallToolResult.builder().isError(false).addTextContent(sb.toString().trim())
+                .meta(Map.of("com.nageoffer.ragent/orderLines", lines)).build();
     }
 
     /**

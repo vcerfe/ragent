@@ -106,7 +106,11 @@ public class BitAfterSaleQueryMcpExecutor {
             log.info("MCP 工具调用完成, toolId={}, afterSaleNo={}, orderNo={}, matched={}, elapsed={}ms",
                     TOOL_ID, afterSaleNo, orderNo, rows.size(), System.currentTimeMillis() - startMs);
             if (!rows.isEmpty()) {
-                return McpToolResults.success(buildResult(rows));
+                var lines = rows.stream().map(row -> Map.of("orderNo", row.getOrderNo(),
+                        "skuCode", row.getSkuCode(), "status", row.getStatus(),
+                        "afterSaleNo", row.getAfterSaleNo())).toList();
+                return CallToolResult.builder().isError(false).addTextContent(buildResult(rows))
+                        .meta(Map.of("com.nageoffer.ragent/orderLines", lines)).build();
             }
             if (afterSaleNo != null) {
                 return BitToolSupport.notFound("售后单 " + afterSaleNo);

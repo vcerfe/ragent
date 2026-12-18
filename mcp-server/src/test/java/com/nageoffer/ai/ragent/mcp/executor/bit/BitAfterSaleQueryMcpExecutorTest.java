@@ -36,7 +36,7 @@ class BitAfterSaleQueryMcpExecutorTest {
     void legendPrecedesRowsAndAppearsOnce() {
         String result = BitAfterSaleQueryMcpExecutor.buildResult(List.of(row("AS1", "处理中"), row("AS2", "已完成")));
 
-        String[] lines = result.split("\n");
+        String[] lines = result.lines().toArray(String[]::new);
         assertEquals("【售后单 2 张】", lines[0]);
         assertEquals(BitAfterSaleQueryMcpExecutor.STATUS_LEGEND, lines[1]);
         assertEquals(result.indexOf("状态说明"), result.lastIndexOf("状态说明"));
