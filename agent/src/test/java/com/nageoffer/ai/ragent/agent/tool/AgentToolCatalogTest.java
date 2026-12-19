@@ -75,7 +75,7 @@ class AgentToolCatalogTest {
         Toolkit toolkit = catalog.buildToolkit(resolved);
 
         assertThat(toolkit.getToolNames())
-                .containsExactlyInAnyOrder(KnowledgeSearchTool.TOOL_NAME, "sales_query");
+                .containsExactlyInAnyOrder(KnowledgeSearchTool.TOOL_NAME, ConversationProductTool.PRESENT, ConversationProductTool.LOOKUP, "sales_query");
         assertThat(toolkit.getTool(KnowledgeSearchTool.TOOL_NAME).getDescription())
                 .isEqualTo("当前 Agent 的知识库工具描述");
         assertThat(toolkit.getTool("sales_query").getDescription()).isEqualTo("查询实时销售数据");
@@ -132,7 +132,7 @@ class AgentToolCatalogTest {
         Toolkit toolkit = catalog.buildToolkit(resolved);
 
         assertThat(toolkit.getToolNames())
-                .containsExactlyInAnyOrder(KnowledgeSearchTool.TOOL_NAME, MemoryFlushTool.TOOL_NAME);
+                .containsExactlyInAnyOrder(KnowledgeSearchTool.TOOL_NAME, ConversationProductTool.PRESENT, ConversationProductTool.LOOKUP, MemoryFlushTool.TOOL_NAME);
         assertThat(toolkit.getTool(MemoryFlushTool.TOOL_NAME).getDescription())
                 .isEqualTo(MEMORY_SLOT_CONTENT);
         // 无参：给了参数就等于把内容写入权交给模型
@@ -154,7 +154,7 @@ class AgentToolCatalogTest {
         AgentToolCatalog.ResolvedCatalog resolved = catalog.resolve(promptsWithMemory("  "));
 
         assertThat(catalog.buildToolkit(resolved).getToolNames())
-                .containsExactly(KnowledgeSearchTool.TOOL_NAME);
+                .containsExactlyInAnyOrder(KnowledgeSearchTool.TOOL_NAME, ConversationProductTool.PRESENT, ConversationProductTool.LOOKUP);
         assertThat(resolved.fingerprint().memoryToolDescription()).isNull();
         assertThat(resolved.displayNameOf(MemoryFlushTool.TOOL_NAME)).isEqualTo(MemoryFlushTool.TOOL_NAME);
     }

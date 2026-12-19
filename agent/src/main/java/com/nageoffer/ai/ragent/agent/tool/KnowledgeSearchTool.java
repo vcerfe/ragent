@@ -117,7 +117,8 @@ public class KnowledgeSearchTool implements AgentTool {
                 log.warn("知识库检索未返回有效内容, toolCallId: {}", toolCallId);
                 return buildResult(toolCallId, SEARCH_ERROR_MESSAGE, true);
             }
-            return buildResult(toolCallId, result, false);
+            var run = com.nageoffer.ai.ragent.agent.memory.ShoppingContext.from(param.getRuntimeContext());
+            return run == null ? buildResult(toolCallId, result, false) : run.knowledge(toolCallId, result);
         } catch (Exception e) {
             if (TaskCancellation.isCancellation(e)) {
                 return buildInterrupted(toolCallId);

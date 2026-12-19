@@ -60,7 +60,8 @@ public class AgentToolCatalog {
      * Toolkit 按名注册会覆盖，这几个名字不许 MCP 工具占用
      */
     private static final Set<String> RESERVED_TOOL_NAMES = Set.of(
-            KnowledgeSearchTool.TOOL_NAME, MemoryFlushTool.TOOL_NAME, SkillLoadTool.TOOL_NAME);
+            KnowledgeSearchTool.TOOL_NAME, MemoryFlushTool.TOOL_NAME, SkillLoadTool.TOOL_NAME,
+            ConversationProductTool.PRESENT, ConversationProductTool.LOOKUP);
 
     private final KnowledgeSearchFacade knowledgeSearchFacade;
     private final IntentNodeRegistry intentNodeRegistry;
@@ -89,6 +90,8 @@ public class AgentToolCatalog {
      */
     public Toolkit buildToolkit(ResolvedCatalog catalog) {
         Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(new ConversationProductTool(true));
+        toolkit.registerAgentTool(new ConversationProductTool(false));
         toolkit.registerAgentTool(new KnowledgeSearchTool(
                 catalog.knowledgeToolDescription, knowledgeSearchFacade));
         if (catalog.memoryToolDescription != null) {
@@ -231,6 +234,8 @@ public class AgentToolCatalog {
 
             Map<String, String> names = new LinkedHashMap<>();
             names.put(KnowledgeSearchTool.TOOL_NAME, KnowledgeSearchTool.DISPLAY_NAME);
+            names.put(ConversationProductTool.PRESENT, "整理展示商品");
+            names.put(ConversationProductTool.LOOKUP, "回查历史商品");
             if (memoryToolDescription != null) {
                 names.put(MemoryFlushTool.TOOL_NAME, MemoryFlushTool.DISPLAY_NAME);
             }

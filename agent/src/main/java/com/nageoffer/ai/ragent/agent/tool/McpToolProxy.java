@@ -29,6 +29,7 @@ import com.nageoffer.ai.ragent.framework.cancellation.TaskCancellation;
 import io.agentscope.core.agent.AgentBase;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
+import com.nageoffer.ai.ragent.agent.memory.ShoppingContext;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
@@ -181,8 +182,25 @@ public class McpToolProxy extends McpTool {
             Map<String, Object> meta = context.map(ctx -> ctx.get(McpMeta.class))
                     .map(McpMeta::entries)
                     .orElseGet(Map::of);
-            return Mono.defer(() -> client.callTool(getName(), param.getInput(), meta))
-                    .map(McpContentConverter::convertCallToolResult)
+            var run = ShoppingContext.from(param.getRuntimeContext());
+            boolean product = run != null && "search_product".equals(getName());
+            return Mono.defer(() -> product
+                            ? client.callTool(getName(), run.criteria(param.getInput()), run.metadata(meta))
+                            : client.callTool(getName(), param.getInput(), meta))
+                    .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                    .publishOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                    .map(response -> {
+                        if (run != null && !Boolean.TRUE.equals(response.isError())) {
+                            if (product) {
+                                return run.observe(param.getToolUseBlock().getId(), response.structuredContent());
+                            }
+                            if (("query_order".equals(getName()) || "query_after_sale".equals(getName()))
+                                    && response.meta() != null) {
+                                run.orderLines(response.meta().get("com.nageoffer.ragent/orderLines"));
+                            }
+                        }
+                        return McpContentConverter.convertCallToolResult(response);
+                    })
                     .map(result -> result.getState() == ToolResultState.RUNNING
                             ? result.withState(ToolResultState.SUCCESS) : result)
                     .onErrorResume(e -> {
