@@ -17,7 +17,6 @@
 
 package com.nageoffer.ai.ragent.agent.skill;
 
-import com.nageoffer.ai.ragent.agent.dao.mapper.AgentContextCompactionMapper;
 import com.nageoffer.ai.ragent.agent.memory.AgentContextCompactionMiddleware;
 import com.nageoffer.ai.ragent.agent.memory.AgentContextCompactor;
 import com.nageoffer.ai.ragent.agent.memory.AgentContextTrimmer;
@@ -118,14 +117,12 @@ class AgentScopeSkillActivationLifecycleTest {
         when(memoryProperties.isSummaryEnabled()).thenReturn(true);
         when(memoryProperties.resolveCompactTriggerChars()).thenReturn(1);
         when(memoryProperties.resolveKeepRecentChars()).thenReturn(1);
-        when(memoryProperties.resolveTrimTriggerChars()).thenReturn(Integer.MAX_VALUE);
+        when(memoryProperties.resolveTrimTriggerChars()).thenReturn(1);
         AgentConversationSummarizer summarizer = mock(AgentConversationSummarizer.class);
         when(summarizer.summarize(anyList(), nullable(String.class), any()))
                 .thenReturn("已压缩的早期对话，不保留退货手册正文。");
-        AgentContextCompactionMapper compactionMapper = mock(AgentContextCompactionMapper.class);
-        when(compactionMapper.selectCount(any())).thenReturn(0L);
         AgentContextCompactor compactor =
-                new AgentContextCompactor(summarizer, memoryProperties, compactionMapper);
+                new AgentContextCompactor(summarizer, memoryProperties);
         AgentContextCompactionMiddleware compactionMiddleware = new AgentContextCompactionMiddleware(
                 new AgentContextTrimmer(memoryProperties), compactor, memoryProperties);
 

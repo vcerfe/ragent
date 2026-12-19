@@ -17,7 +17,6 @@
 
 package com.nageoffer.ai.ragent.agent.memory;
 
-import com.nageoffer.ai.ragent.agent.dao.mapper.AgentContextCompactionMapper;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -64,7 +63,7 @@ class AgentContextCompactionMiddlewareTest {
         trimmer = new AgentContextTrimmer(memoryProperties);
         summarizer = mock(AgentConversationSummarizer.class);
         AgentContextCompactor compactor = new AgentContextCompactor(
-                summarizer, memoryProperties, mock(AgentContextCompactionMapper.class));
+                summarizer, memoryProperties);
         middleware = new AgentContextCompactionMiddleware(trimmer, compactor, memoryProperties);
     }
 

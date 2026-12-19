@@ -20,7 +20,6 @@ package com.nageoffer.ai.ragent.agent.memory;
 import cn.hutool.core.util.StrUtil;
 import com.nageoffer.ai.ragent.agent.config.AgentEngineConfiguration;
 import com.nageoffer.ai.ragent.agent.config.AgentProperties;
-import com.nageoffer.ai.ragent.agent.dao.mapper.AgentContextCompactionMapper;
 import com.nageoffer.ai.ragent.infra.config.AIModelProperties;
 import com.nageoffer.ai.ragent.rag.core.prompt.AgentPromptResolver;
 import com.nageoffer.ai.ragent.rag.core.prompt.AgentPromptSlot;
@@ -150,7 +149,7 @@ class AgentCompactionReplayLiveTest {
             this.session = session;
             this.out = out;
             this.summarizer = new RecordingSummarizer(model, agent, resolver, memory);
-            this.compactor = new AgentContextCompactor(summarizer, memory, mock(AgentContextCompactionMapper.class));
+            this.compactor = new AgentContextCompactor(summarizer, memory);
         }
 
         String run() throws IOException {

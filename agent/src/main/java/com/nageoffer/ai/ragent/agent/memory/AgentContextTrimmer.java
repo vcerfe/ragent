@@ -76,9 +76,13 @@ public class AgentContextTrimmer {
      * 按当前保护规则试算净回收字符数，保留原文供摘要使用
      */
     public int reclaimableChars(List<Msg> messages) {
+        return reclaimableChars(messages, null);
+    }
+
+    int reclaimableChars(List<Msg> messages, ShoppingContext.Run run) {
         List<Cycle> cycles = splitCycles(messages);
         Set<Integer> protectedCycles = protectedCycles(messages, cycles, memoryProperties.resolveKeepRecentCycles());
-        return collectCandidates(messages, cycles, protectedCycles, memoryProperties.getEvictableTools())
+        return collectCandidates(messages, cycles, protectedCycles, memoryProperties.getEvictableTools(), run)
                 .stream().mapToInt(Candidate::reclaimable).sum();
     }
 
@@ -86,17 +90,17 @@ public class AgentContextTrimmer {
      * 就地裁剪，返回替换映射供调用方同步上行列表
      */
     public TrimResult trimInPlace(List<Msg> messages) {
-        return trim(messages, false);
+        return trim(messages, false, null);
     }
 
     /**
      * 压缩刚改写过头部，之后的前缀缓存本来就要重算；这时不看裁剪水位，直接清掉保留段里过了保护期的工具结果，免得过几轮再改写一次
      */
     public TrimResult trimAfterCompact(List<Msg> messages) {
-        return trim(messages, true);
+        return trim(messages, true, null);
     }
 
-    private TrimResult trim(List<Msg> messages, boolean prefixAlreadyInvalidated) {
+    TrimResult trim(List<Msg> messages, boolean prefixAlreadyInvalidated, ShoppingContext.Run run) {
         int totalChars = AgentContextChars.total(messages);
         if (!prefixAlreadyInvalidated && totalChars <= memoryProperties.resolveTrimTriggerChars()) {
             return TrimResult.UNCHANGED;
@@ -105,7 +109,7 @@ public class AgentContextTrimmer {
         List<Cycle> cycles = splitCycles(messages);
         Set<Integer> protectedCycles = protectedCycles(messages, cycles, memoryProperties.resolveKeepRecentCycles());
         List<Candidate> candidates = collectCandidates(messages, cycles, protectedCycles,
-                memoryProperties.getEvictableTools());
+                memoryProperties.getEvictableTools(), run);
         if (candidates.isEmpty()) {
             return TrimResult.UNCHANGED;
         }
@@ -197,7 +201,7 @@ public class AgentContextTrimmer {
     }
 
     private List<Candidate> collectCandidates(List<Msg> messages, List<Cycle> cycles,
-                                              Set<Integer> protectedCycles, List<String> evictableTools) {
+                                              Set<Integer> protectedCycles, List<String> evictableTools, ShoppingContext.Run run) {
         List<Candidate> candidates = new ArrayList<>();
         for (int c = 0; c < cycles.size(); c++) {
             if (protectedCycles.contains(c)) {
@@ -212,8 +216,13 @@ public class AgentContextTrimmer {
                             || !evictableTools.contains(block.getName()) || isEvicted(block)) {
                         continue;
                     }
+                    boolean product = "search_product".equals(block.getName());
+                    if ((run == null && product) || (run != null && !run.canTrim(block))) continue;
                     int originChars = AgentContextChars.ofOutput(block);
-                    String preview = preview(originChars, inputs.get(block.getId()));
+                    String preview = run == null ? preview(originChars, inputs.get(block.getId()))
+                            : EVICTED_PREFIX + originChars + " 字符，" + block.getName() + "，"
+                            + (block.getMetadata() == null ? "" : block.getMetadata().get("observedAt"))
+                            + "，调用 conversation_fact_lookup 回查，evidence=" + ShoppingContext.reference(block) + "]";
                     int reclaimable = originChars - preview.length();
                     if (reclaimable > 0) {
                         candidates.add(new Candidate(msgIndex, block, reclaimable, preview));
@@ -276,11 +285,16 @@ public class AgentContextTrimmer {
      */
     private ToolResultBlock evict(Candidate candidate) {
         ToolResultBlock origin = candidate.block();
+        var metadata = origin.getMetadata();
+        if (metadata != null && metadata.containsKey("evidenceId")) {
+            metadata = new java.util.HashMap<>(metadata);
+            metadata.put("evicted", true);
+        }
         return ToolResultBlock.builder()
                 .id(origin.getId())
                 .name(origin.getName())
                 .output(TextBlock.builder().text(candidate.preview()).build())
-                .metadata(origin.getMetadata())
+                .metadata(metadata)
                 .state(origin.getState())
                 .build();
     }
@@ -297,9 +311,10 @@ public class AgentContextTrimmer {
     }
 
     /**
-     * 靠占位前缀识别已清理块，不依赖 metadata
+     * 已归档结果用结构化标记识别，普通知识工具结果保留原有占位规则
      */
     static boolean isEvicted(ToolResultBlock block) {
+        if (block.getMetadata() != null && Boolean.TRUE.equals(block.getMetadata().get("evicted"))) return true;
         List<ContentBlock> output = block.getOutput();
         return output.size() == 1
                 && output.get(0) instanceof TextBlock text

@@ -18,10 +18,9 @@
 package com.nageoffer.ai.ragent.agent.memory;
 
 import cn.hutool.core.util.StrUtil;
-import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import cn.hutool.core.util.IdUtil;
 import com.nageoffer.ai.ragent.agent.config.ConditionalOnAgentEngine;
-import com.nageoffer.ai.ragent.agent.dao.entity.AgentContextCompactionDO;
-import com.nageoffer.ai.ragent.agent.dao.mapper.AgentContextCompactionMapper;
+import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -55,7 +54,6 @@ public class AgentContextCompactor {
 
     private final AgentConversationSummarizer summarizer;
     private final AgentMemoryProperties memoryProperties;
-    private final AgentContextCompactionMapper compactionMapper;
 
     /**
      * 用摘要替换早期消息，返回是否完成替换
@@ -78,6 +76,11 @@ public class AgentContextCompactor {
 
         List<Msg> tail = new ArrayList<>(messages.subList(cutoff, messages.size()));
 
+        ShoppingContext.Run run = ShoppingContext.from(context);
+        if (run != null && !canSummarize(material, run)) {
+            log.info("仍有未读商品或未结束的工具调用，保留原始对话");
+            return false;
+        }
         String summaryText = summarizer.summarize(material, existingSummary, context);
         if (StrUtil.isBlank(summaryText)) {
             return false;
@@ -85,46 +88,67 @@ public class AgentContextCompactor {
 
         // 先生成摘要并组装新列表，成功后再回写会话消息
         List<Msg> compacted = new ArrayList<>(tail.size() + 1);
-        compacted.add(buildSummaryMsg(summaryText));
+        if (run != null && !validSummary(summaryText, material, existingSummary)) {
+            log.warn("摘要含未经证实的价格、标识或敏感字段，保留原始对话");
+            return false;
+        }
+        Msg summary = buildSummaryMsg(summaryText);
+        String previous = hasSummary && messages.get(0).getMetadata() != null ?
+                String.valueOf(messages.get(0).getMetadata().getOrDefault("compactionId","")) : "";
+        var references = material.stream().flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                .map(ShoppingContext::reference).filter(java.util.Objects::nonNull).distinct().toList();
+        var sources = java.util.Map.of("previous", previous, "messages",
+                material.stream().map(Msg::getId).toList(), "evidence", references);
+        int after = AgentContextChars.of(summary) + AgentContextChars.total(tail);
+        if (run != null && after >= totalChars) return false;
+        compacted.add(summary.withMetadata(java.util.Map.of(
+                "compactionId",IdUtil.getSnowflakeNextIdStr(), "sources",sources,
+                "materialCount",material.size(), "materialChars",materialChars,
+                "beforeChars",totalChars,"afterChars",after)));
         compacted.addAll(tail);
         messages.clear();
         messages.addAll(compacted);
         int totalCharsAfter = AgentContextChars.total(messages);
         log.info("上下文压缩完成, 切点: {}, 消息数: {} -> {}, 总字符: {} -> {}",
                 cutoff, sizeBefore, messages.size(), totalChars, totalCharsAfter);
-        audit(context.getUserId(), context.getSessionId(), summaryText,
-                material.size(), materialChars, totalChars, totalCharsAfter);
         return true;
     }
 
-    /**
-     * 摘要每代覆盖，这张表是唯一的存档；落库失败只报警不回滚
-     */
-    private void audit(String userId, String sessionId, String summaryText,
-                       int materialMsgCount, int materialChars, int charsBefore, int charsAfter) {
-        try {
-            long generation = compactionMapper.selectCount(Wrappers.lambdaQuery(AgentContextCompactionDO.class)
-                    .eq(AgentContextCompactionDO::getUserId, userId)
-                    .eq(AgentContextCompactionDO::getConversationId, sessionId)) + 1;
-            compactionMapper.insert(AgentContextCompactionDO.builder()
-                    .userId(userId)
-                    .conversationId(sessionId)
-                    .generation((int) generation)
-                    .summary(summaryText)
-                    .materialMsgCount(materialMsgCount)
-                    .materialChars(materialChars)
-                    .summaryChars(summaryText.length())
-                    .contextCharsBefore(charsBefore)
-                    .contextCharsAfter(charsAfter)
-                    .build());
-        } catch (Exception e) {
-            log.warn("上下文压缩事件落库失败, 压缩本身已生效, userId: {}, sessionId: {}", userId, sessionId, e);
+    private boolean canSummarize(List<Msg> material, ShoppingContext.Run run) {
+        java.util.Set<String> pending = new java.util.HashSet<>();
+        for (Msg msg : material) {
+            for (var use : msg.getContentBlocks(io.agentscope.core.message.ToolUseBlock.class)) {
+                pending.add(use.getId());
+            }
+            for (var result : msg.getContentBlocks(ToolResultBlock.class)) {
+                pending.remove(result.getId());
+                if (ShoppingContext.reference(result) != null && !AgentContextTrimmer.isEvicted(result)
+                        && result.getState()==io.agentscope.core.message.ToolResultState.SUCCESS
+                        && !run.wasRead(result)) return false;
+            }
         }
+        return pending.isEmpty();
     }
 
-    /**
-     * 从尾部往前累计，保留够量后遇到的第一个用户轮起点就是切点
-     */
+    // 商品价格仅允许通过批次/证据取回，避免模型把正确的数值绑定到错误的规格上。
+    static boolean validSummary(String summary, List<Msg> material, String previous) {
+        if (summary.matches("(?s).*(?:[¥￥]|\\d\\s*(?:元|块钱|CNY)|1[3-9]\\d{9}|收货地址|支付密码).*")) {
+            return false;
+        }
+        StringBuilder sources = new StringBuilder(previous == null ? "" : previous);
+        for (Msg msg : material) {
+            sources.append('\n').append(msg.getTextContent());
+            for (var result : msg.getContentBlocks(ToolResultBlock.class)) {
+                sources.append('\n').append(ShoppingContext.text(result));
+            }
+        }
+        var ids = java.util.regex.Pattern.compile("[A-Za-z0-9_-]*\\d[A-Za-z0-9_-]*").matcher(summary);
+        while (ids.find()) {
+            if (sources.indexOf(ids.group()) < 0) return false;
+        }
+        return true;
+    }
+
     private int findSafeCutoff(List<Msg> messages, int keepRecentChars) {
         int kept = 0;
         for (int i = messages.size() - 1; i >= 1; i--) {

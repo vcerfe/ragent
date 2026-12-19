@@ -63,7 +63,15 @@ agent:
     context-window-chars: 100000
     summary-enabled: true
     long-term-enabled: true
-    evictable-tools: [ search_knowledge ]
+    evictable-tools: [ search_knowledge, search_product ]
+    embedding-model: qwen-emb-8b
+    recall-top-k: 5
+    decay:
+      enabled: true
+      preference-half-life-days: 90
+      fact-half-life-days: 365
+      hot-threshold: 0.5
+      cold-threshold: 0.125
   trace:
     enabled: false
     capture-content: true

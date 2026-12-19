@@ -17,7 +17,6 @@
 
 package com.nageoffer.ai.ragent.agent.memory;
 
-import com.nageoffer.ai.ragent.agent.dao.mapper.AgentContextCompactionMapper;
 import com.nageoffer.ai.ragent.agent.config.AgentProperties;
 import com.nageoffer.ai.ragent.rag.core.prompt.AgentPromptResolver;
 import com.nageoffer.ai.ragent.rag.core.prompt.AgentPromptSlot;
@@ -52,6 +51,15 @@ import static org.mockito.Mockito.when;
 
 class AgentContextCompactorTest {
 
+    @Test
+    void summaryCannotInventIdentifiersOrReassignHistoricPrices() {
+        List<Msg> source = List.of(Msg.builder().role(MsgRole.USER).name("user")
+                .textContent("H20-W 白色 649 元，H20-B 黑色 599 元").build());
+        assertThat(AgentContextCompactor.validSummary("H20-W 白色 599 元", source, null)).isFalse();
+        assertThat(AgentContextCompactor.validSummary("已选择 H30-W", source, null)).isFalse();
+        assertThat(AgentContextCompactor.validSummary("买家在比较 H20-W 和 H20-B", source, null)).isTrue();
+    }
+
     private static final String FIRST_SUMMARY = "## 用户诉求\n邮件确认后再发\n## 待办\n等待确认\n## 当前进度\n已起草，未发出";
     private static final String SECOND_SUMMARY = "## 用户诉求\n邮件确认后再发\n## 待办\n无\n## 当前进度\n已发出";
     private static final RuntimeContext RUN = RuntimeContext.builder().userId("u-1").sessionId("c-1").build();
@@ -66,7 +74,7 @@ class AgentContextCompactorTest {
         memoryProperties.setContextWindowChars(8_000);
         keep = memoryProperties.resolveKeepRecentChars();
         summarizer = mock(AgentConversationSummarizer.class);
-        compactor = new AgentContextCompactor(summarizer, memoryProperties, mock(AgentContextCompactionMapper.class));
+        compactor = new AgentContextCompactor(summarizer, memoryProperties);
     }
 
     @Test
@@ -82,11 +90,10 @@ class AgentContextCompactorTest {
         AgentPromptResolver promptResolver = mock(AgentPromptResolver.class);
         when(promptResolver.render(eq(AgentPromptSlot.AGENT_CONTEXT_COMPACTION), anyMap()))
                 .thenReturn("按小节输出会话摘要");
-        AgentContextCompactionMapper compactionMapper = mock(AgentContextCompactionMapper.class);
         AgentConversationSummarizer summarizer =
                 new AgentConversationSummarizer(model, new AgentProperties(), promptResolver, memoryProperties);
         AgentContextCompactor compactor =
-                new AgentContextCompactor(summarizer, memoryProperties, compactionMapper);
+                new AgentContextCompactor(summarizer, memoryProperties);
         List<Msg> context = new ArrayList<>(List.of(
                 message(MsgRole.USER, "邮件先起草，未经确认不要发送"),
                 message(MsgRole.ASSISTANT, "历史".repeat(2_500)),
@@ -101,7 +108,6 @@ class AgentContextCompactorTest {
             assertThat(context.get(i)).isSameAs(before.get(i));
         }
         verify(model).stream(anyList(), any(), any());
-        verifyNoInteractions(compactionMapper);
     }
 
     @Test
@@ -225,16 +231,15 @@ class AgentContextCompactorTest {
         memoryProperties.setContextWindowChars(8_000);
         Model model = mock(Model.class);
         AgentPromptResolver promptResolver = mock(AgentPromptResolver.class);
-        AgentContextCompactionMapper compactionMapper = mock(AgentContextCompactionMapper.class);
         AgentConversationSummarizer realSummarizer =
                 new AgentConversationSummarizer(model, new AgentProperties(), promptResolver, memoryProperties);
         AgentContextCompactor realCompactor =
-                new AgentContextCompactor(realSummarizer, memoryProperties, compactionMapper);
+                new AgentContextCompactor(realSummarizer, memoryProperties);
 
         assertThat(context.get(1).getRole()).isEqualTo(MsgRole.USER);
         assertThat(realCompactor.compactInPlace(context, RUN)).isFalse();
         assertThat(context).containsExactlyElementsOf(before);
-        verifyNoInteractions(model, promptResolver, compactionMapper);
+        verifyNoInteractions(model, promptResolver);
     }
 
     /**

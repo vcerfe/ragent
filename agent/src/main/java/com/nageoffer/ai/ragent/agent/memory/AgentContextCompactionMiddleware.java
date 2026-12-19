@@ -61,7 +61,12 @@ public class AgentContextCompactionMiddleware implements MiddlewareBase {
                                       Function<ReasoningInput, Flux<AgentEvent>> next) {
         AgentState state = RuntimeContext.resolveAgentState(context, agent);
         List<Msg> messages = state.contextMutable();
-        if (shouldCompact(messages)) {
+        ShoppingContext.Run run = ShoppingContext.from(context);
+        if (run != null) {
+            var downstream = next;
+            next = processed -> downstream.apply(stamp(processed, messages, run.epoch()));
+        }
+        if (shouldCompact(messages, run)) {
             return compact(messages, input, context).flatMapMany(next);
         }
         return next.apply(trimToolResults(messages, input, context));
@@ -70,14 +75,14 @@ public class AgentContextCompactionMiddleware implements MiddlewareBase {
     /**
      * 摘要启用且末条为用户消息、超过压缩水位，只靠裁剪又回不到裁剪水位时才尝试压缩
      */
-    private boolean shouldCompact(List<Msg> messages) {
+    private boolean shouldCompact(List<Msg> messages, ShoppingContext.Run run) {
         if (!memoryProperties.isSummaryEnabled()
                 || messages.isEmpty() || messages.get(messages.size() - 1).getRole() != MsgRole.USER) {
             return false;
         }
         int total = AgentContextChars.total(messages);
         return total > memoryProperties.resolveCompactTriggerChars()
-                && total - trimmer.reclaimableChars(messages) > memoryProperties.resolveTrimTriggerChars();
+                && total - runReclaimable(messages, run) > memoryProperties.resolveTrimTriggerChars();
     }
 
     /**
@@ -103,9 +108,27 @@ public class AgentContextCompactionMiddleware implements MiddlewareBase {
                 });
     }
 
+    private ReasoningInput stamp(ReasoningInput input, List<Msg> state, long epoch) {
+        if (state.isEmpty()) return input;
+        Msg first = state.get(0);
+        var metadata = new java.util.HashMap<String,Object>();
+        if (first.getMetadata()!=null) metadata.putAll(first.getMetadata());
+        metadata.put("runEpoch",epoch);
+        Msg stamped = first.withMetadata(metadata);
+        state.set(0, stamped);
+        var messages = input.messages().stream().map(m -> m == first ? stamped : m).toList();
+        return new ReasoningInput(messages,input.tools(),input.options());
+    }
+
+    private int runReclaimable(List<Msg> messages, ShoppingContext.Run run) {
+        return run == null ? trimmer.reclaimableChars(messages) : trimmer.reclaimableChars(messages, run);
+    }
+
     private void trimRetainedTail(List<Msg> messages, RuntimeContext context) {
         try {
-            trimmer.trimAfterCompact(messages);
+            var run = ShoppingContext.from(context);
+            if (run == null) trimmer.trimAfterCompact(messages);
+            else trimmer.trim(messages, true, run);
         } catch (Exception e) {
             log.warn("压缩后保留段裁剪异常, 按压缩结果继续推理, sessionId: {}", context.getSessionId(), e);
         }
@@ -116,7 +139,8 @@ public class AgentContextCompactionMiddleware implements MiddlewareBase {
      */
     private ReasoningInput trimToolResults(List<Msg> messages, ReasoningInput input, RuntimeContext context) {
         try {
-            TrimResult result = trimmer.trimInPlace(messages);
+            var run = ShoppingContext.from(context);
+            TrimResult result = run == null ? trimmer.trimInPlace(messages) : trimmer.trim(messages, false, run);
             if (!result.changed()) {
                 return input;
             }
