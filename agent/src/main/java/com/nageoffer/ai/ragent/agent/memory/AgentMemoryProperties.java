@@ -17,6 +17,7 @@
 
 package com.nageoffer.ai.ragent.agent.memory;
 
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.Min;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -64,7 +65,7 @@ public class AgentMemoryProperties {
     private static final int SUMMARY_MAX_CEIL_CHARS = 6000;
 
     /**
-     * 长期记忆注入块上限：0.005×预算 夹进 [1500, 6000]，全量注入因此同时是记忆总量的硬上界
+     * 长期记忆注入块上限：0.005×预算 夹进 [1500, 6000]，仅限制进入本轮请求的内容
      */
     private static final double MEMORY_MAX_RATIO = 0.005D;
     private static final int MEMORY_MAX_FLOOR_CHARS = 1500;
@@ -93,6 +94,14 @@ public class AgentMemoryProperties {
      * 关掉即停抽取与注入，已沉淀的条目原样保留；与 summaryEnabled 同性质的运维出口
      */
     private boolean longTermEnabled = true;
+
+    private String embeddingModel = "qwen-emb-8b";
+
+    @Min(1)
+    private int recallTopK = 5;
+
+    @Valid
+    private final MemoryDecay decay = new MemoryDecay();
 
     /**
      * 允许清理的工具白名单；默认值须可变，绑定器直接 clear + addAll

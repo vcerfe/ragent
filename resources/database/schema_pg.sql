@@ -521,6 +521,8 @@ CREATE TABLE t_agent_memory (
     invalid_at        TIMESTAMP,
     source_message_id VARCHAR(20),
     expressed_at      TIMESTAMP,
+    last_activated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    reinforcement_count INTEGER NOT NULL DEFAULT 0 CHECK (reinforcement_count >= 0),
     create_time       TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
     update_time       TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -1028,6 +1030,8 @@ COMMENT ON COLUMN t_agent_memory.source_message_id IS '当前正文依据的用�
 COMMENT ON COLUMN t_agent_memory.expressed_at IS '那条用户消息的入库时间，即用户表达时间，不是本行写入时间；早期数据为空';
 COMMENT ON COLUMN t_agent_memory.create_time IS '本行写入时间';
 COMMENT ON COLUMN t_agent_memory.update_time IS '本行最近一次修改（改写、失效）的时间';
+COMMENT ON COLUMN t_agent_memory.last_activated_at IS '最近一次用户确认、修改或强化的时间，读取不会刷新';
+COMMENT ON COLUMN t_agent_memory.reinforcement_count IS '当前内容经用户再次确认的次数，内容变化后归零';
 
 -- t_agent_memory_cursor
 COMMENT ON COLUMN t_agent_memory_cursor.user_id IS '用户ID';

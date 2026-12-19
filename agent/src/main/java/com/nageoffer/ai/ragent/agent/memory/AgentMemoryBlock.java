@@ -23,7 +23,7 @@ import lombok.NoArgsConstructor;
 import java.util.List;
 
 /**
- * 记忆注入块的渲染口径：注入与容量计算共用这一处，量的是成品不是正文求和
+ * 记忆注入块的渲染口径：按本轮完整提示块计量，存储容量与注入预算独立
  */
 @NoArgsConstructor(access = AccessLevel.PRIVATE)
 final class AgentMemoryBlock {
