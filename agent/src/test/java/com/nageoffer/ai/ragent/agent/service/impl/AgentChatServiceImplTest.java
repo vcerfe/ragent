@@ -120,7 +120,8 @@ class AgentChatServiceImplTest {
         detector = mock(InputRiskDetector.class);
         when(detector.detect(anyString(), any())).thenReturn(Set.of());
         service = new AgentChatServiceImpl(agentProvider, conversationService, taskManager, runGate, memoryLearner,
-                new AgentInputGuard(detector, conversationService, new InputGuardProperties()));
+                new AgentInputGuard(detector, conversationService, new InputGuardProperties()),
+                mock(com.nageoffer.ai.ragent.agent.memory.ShoppingContext.class, org.mockito.Mockito.RETURNS_DEEP_STUBS));
 
         gateReleased = new AtomicInteger();
         when(runGate.acquire(anyString(), anyString(), anyString())).thenReturn(gateReleased::incrementAndGet);

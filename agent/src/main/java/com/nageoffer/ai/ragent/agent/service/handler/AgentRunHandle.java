@@ -101,6 +101,10 @@ public class AgentRunHandle {
      */
     private final RuntimeContext runtimeContext;
 
+    RuntimeContext runtimeContext() {
+        return runtimeContext;
+    }
+
     public AgentRunHandle(String taskId, SseEmitterSender sender, StreamTaskManager taskManager,
                           AgentToolExecutionFacts facts, RuntimeContext runtimeContext) {
         this.taskId = taskId;

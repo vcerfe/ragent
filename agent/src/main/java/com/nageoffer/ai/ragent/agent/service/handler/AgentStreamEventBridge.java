@@ -208,6 +208,14 @@ public class AgentStreamEventBridge {
                         new AgentMessageDelta(TextKind.ANSWER.kind, content));
             }
             String messageId = settleAndPersistMessage(content, AgentMessageStatus.NORMAL);
+            if (messageId == null && com.nageoffer.ai.ragent.agent.memory.ShoppingContext
+                    .from(runHandle.runtimeContext()) != null) {
+                sender.sendEvent(AgentSSEEventType.HINT.value(), new AgentHintPayload(HINT_AGENT,
+                        "本轮答复与展示记录未能保存。已发起的交易请先查单核实。"));
+                sendTerminal(AgentSSEEventType.FINISH,
+                        new AgentCompletionPayload(null, title, AgentMessageStatus.INTERRUPTED.name(), facts.settleRun()));
+                return;
+            }
             sendTerminal(AgentSSEEventType.FINISH,
                     new AgentCompletionPayload(messageId, title, AgentMessageStatus.NORMAL.name(), facts.settleRun()));
         });
@@ -659,8 +667,10 @@ public class AgentStreamEventBridge {
         flushSealedTextBlocks();
         returned.forEach(progress -> sender.sendEvent(AgentSSEEventType.BLOCK.value(), progress));
         try {
-            return conversationService.addAssistantMessage(conversationId, userId, content,
-                    thinking, settled, replyToMessageId, status, facts.settleRun());
+            var run = com.nageoffer.ai.ragent.agent.memory.ShoppingContext.from(runHandle.runtimeContext());
+            java.util.function.Supplier<String> save = () -> conversationService.addAssistantMessage(
+                    conversationId, userId, content, thinking, settled, replyToMessageId, status, facts.settleRun());
+            return run == null ? save.get() : run.persist(status == AgentMessageStatus.NORMAL, save);
         } catch (Exception e) {
             log.error("Agent 终答落库失败, conversationId: {}", conversationId, e);
             return null;

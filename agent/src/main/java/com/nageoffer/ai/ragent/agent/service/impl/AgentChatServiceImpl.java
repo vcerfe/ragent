@@ -26,6 +26,7 @@ import com.nageoffer.ai.ragent.agent.config.ReActAgentProvider.ActiveAgent;
 import com.nageoffer.ai.ragent.agent.dto.AgentConfirmSettlement;
 import com.nageoffer.ai.ragent.agent.dto.AgentMetaPayload;
 import com.nageoffer.ai.ragent.agent.enums.AgentSSEEventType;
+import com.nageoffer.ai.ragent.agent.memory.ShoppingContext;
 import com.nageoffer.ai.ragent.agent.memory.AgentMemoryLearner;
 import com.nageoffer.ai.ragent.agent.service.AgentChatService;
 import com.nageoffer.ai.ragent.agent.service.AgentConversationService;
@@ -80,6 +81,7 @@ public class AgentChatServiceImpl implements AgentChatService {
     private final AgentRunGate runGate;
     private final AgentMemoryLearner memoryLearner;
     private final AgentInputGuard inputGuard;
+    private final ShoppingContext shoppingContext;
 
     @Override
     public void streamChat(String question, String conversationId, SseEmitter emitter) {
@@ -324,7 +326,7 @@ public class AgentChatServiceImpl implements AgentChatService {
     /**
      * 事实源在构建时就位，中间件从上下文取它；其余 key 建完再 put——底层 ConcurrentHashMap 不接受 null
      */
-    private static RuntimeContext buildRuntimeContext(RunScope scope, AgentToolExecutionFacts facts,
+    private RuntimeContext buildRuntimeContext(RunScope scope, AgentToolExecutionFacts facts,
                                                       AgentConfirmPreviews previews) {
         RuntimeContext runtimeContext = RuntimeContext.builder()
                 .userId(scope.userId())
@@ -332,6 +334,9 @@ public class AgentChatServiceImpl implements AgentChatService {
                 .put(McpMeta.class, new McpMeta(AgentMcpMeta.ofUser(scope.userId())))
                 .put(AgentToolExecutionFacts.RUNTIME_CONTEXT_KEY, facts)
                 .build();
+        ShoppingContext.Run run = shoppingContext.open(scope.userId(), scope.conversationId(), scope.taskId(),
+                scope.replyToMessageId(), scope.confirmMessageId() != null);
+        runtimeContext.put(ShoppingContext.Run.class, run);
         runtimeContext.put(AgentConfirmPreviews.RUNTIME_CONTEXT_KEY, previews);
         runtimeContext.put(AgentTraceContextKeys.TASK_ID, scope.taskId());
         runtimeContext.put(AgentTraceContextKeys.REPLY_TO_MESSAGE_ID, scope.replyToMessageId());

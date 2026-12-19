@@ -22,6 +22,8 @@ import com.nageoffer.ai.ragent.agent.config.ConditionalOnAgentEngine;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.ModelCallEndEvent;
+import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.middleware.MiddlewareBase;
@@ -50,7 +52,7 @@ import java.util.function.Function;
 public class AgentUserMemoryMiddleware implements MiddlewareBase {
 
     /**
-     * 调用级快照的存放键，flush 工具写入成功后就地覆盖这一格
+     * 本次运行的召回结果，集合版本变化后由推理中间件重新选择
      */
     public static final String SNAPSHOT_KEY = "__user_memory_snapshot__";
 
@@ -64,6 +66,20 @@ public class AgentUserMemoryMiddleware implements MiddlewareBase {
 
     private Flux<AgentEvent> dispatch(RuntimeContext runtimeContext, ReasoningInput input,
                                       Function<ReasoningInput, Flux<AgentEvent>> next) {
+        var run = ShoppingContext.from(runtimeContext);
+        if (run != null) {
+            return Mono.fromCallable(run::recall)
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .flatMapMany(snapshot -> {
+                        runtimeContext.put(SNAPSHOT_KEY, snapshot);
+                        ReasoningInput withMemory = inject(input, snapshot);
+                        List<Msg> messages = new ArrayList<>(withMemory.messages());
+                        messages.removeIf(msg -> "__shopping_task__".equals(msg.getName()));
+                        messages.add(personaBoundary(messages), Msg.builder().name("__shopping_task__")
+                                .role(MsgRole.USER).textContent(run.prompt()).build());
+                        return next.apply(new ReasoningInput(messages, input.tools(), input.options()));
+                    });
+        }
         AgentMemorySnapshot cached = runtimeContext == null ? null : runtimeContext.get(SNAPSHOT_KEY);
         if (cached != null) {
             return next.apply(inject(input, cached));
@@ -72,6 +88,24 @@ public class AgentUserMemoryMiddleware implements MiddlewareBase {
         return Mono.fromCallable(() -> load(runtimeContext))
                 .subscribeOn(Schedulers.boundedElastic())
                 .flatMapMany(snapshot -> next.apply(inject(input, snapshot)));
+    }
+
+    @Override
+    public Flux<AgentEvent> onModelCall(Agent agent, RuntimeContext context, ModelCallInput input,
+                                        Function<ModelCallInput, Flux<AgentEvent>> next) {
+        var run = ShoppingContext.from(context);
+        if (run == null) return next.apply(input);
+        return next.apply(input).concatMap(event -> {
+            if (!(event instanceof ModelCallEndEvent end)) return Mono.just(event);
+            return Mono.fromCallable(() -> {
+                run.recordInput(input, end.getUsage());
+                log.info("模型输入统计, 消息字符={}, 工具数={}, 实际输入token={}, 缓存token={}",
+                        AgentContextChars.total(input.messages()), input.tools() == null ? 0 : input.tools().size(),
+                        end.getUsage() == null ? null : end.getUsage().getInputTokens(),
+                        end.getUsage() == null ? null : end.getUsage().getCachedTokens());
+                return event;
+            }).subscribeOn(Schedulers.boundedElastic());
+        });
     }
 
     private AgentMemorySnapshot load(RuntimeContext runtimeContext) {
