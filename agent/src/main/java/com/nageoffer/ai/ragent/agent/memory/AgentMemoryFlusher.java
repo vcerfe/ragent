@@ -69,16 +69,6 @@ public class AgentMemoryFlusher {
     }
 
     /**
-     * flush 后重读生效条目，就地刷新本轮快照；开关关闭时与注入一致给空快照，开启时读不到应抛异常而非退空
-     */
-    public AgentMemorySnapshot reloadSnapshot(String userId) {
-        if (!memoryProperties.isLongTermEnabled()) {
-            return AgentMemorySnapshot.empty();
-        }
-        return new AgentMemorySnapshot(memoryRepository.listActiveItems(userId));
-    }
-
-    /**
      * 模型调用在事务外，事务只包提交那一下
      */
     private AgentMemoryOutcome flushLocked(String userId, String requestMessageId) {
@@ -94,13 +84,10 @@ public class AgentMemoryFlusher {
                     userId, request.getConversationId(), request.getId(), BACKGROUND_MESSAGES);
             // 请求较早、执行较晚时，用户可能已在别处更正或清空过；只拿来约束本次判断，不替后台消费
             List<AgentMessageDO> later = memoryRepository.loadUserMessagesAfter(userId, request.getId(), LATER_MESSAGES);
+            long revision = memoryRepository.revision(userId);
             List<AgentMemoryItem> active = memoryRepository.listActiveItems(userId);
             judgement = memoryJudge.judgeFlush(active, request, background, later);
-            edit = AgentMemoryEdit.plan(active, judgement.decisions(), memoryProperties.resolveMemoryMaxChars());
-        } catch (AgentMemoryCapacityException e) {
-            log.warn("长期记忆本次新内容超出容量, 未提交, userId: {}, 渲染字符: {}, 上限: {}",
-                    userId, e.getProjectedChars(), e.getMaxChars());
-            return AgentMemoryOutcome.of(Status.CAPACITY_EXCEEDED);
+            edit = AgentMemoryEdit.plan(active, judgement.decisions(), revision);
         } catch (Exception e) {
             log.warn("长期记忆主动整理读取、仲裁或决策校验失败, 未提交, userId: {}", userId, e);
             return AgentMemoryOutcome.of(Status.FAILED);
@@ -108,7 +95,8 @@ public class AgentMemoryFlusher {
 
         if (!edit.isEmpty()) {
             try {
-                memoryRepository.commitFlush(userId, edit);
+                List<String> submitted = memoryRepository.commitFlush(userId, edit);
+                return new AgentMemoryOutcome(Status.COMMITTED, submitted, judgement.explanation());
             } catch (Exception e) {
                 // 事务内抛出通常已回滚，但提交那一刻出的错说不准，一律按无法确认如实报
                 log.error("长期记忆主动整理提交抛出异常, 是否已写入无法确认, userId: {}", userId, e);

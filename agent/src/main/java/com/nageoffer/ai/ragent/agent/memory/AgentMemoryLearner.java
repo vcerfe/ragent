@@ -106,14 +106,11 @@ public class AgentMemoryLearner {
             if (messages.size() < memoryProperties.resolveExtractMinTurns()) {
                 return AgentMemoryOutcome.of(Status.BELOW_THRESHOLD);
             }
+            long revision = memoryRepository.revision(userId);
             List<AgentMemoryItem> active = memoryRepository.listActiveItems(userId);
             List<AgentMessageDO> background = memoryRepository.loadBackground(userId, messages);
             judgement = memoryJudge.judgeBackground(active, messages, background);
-            edit = AgentMemoryEdit.plan(active, judgement.decisions(), memoryProperties.resolveMemoryMaxChars());
-        } catch (AgentMemoryCapacityException e) {
-            log.warn("长期记忆本批新内容超出容量, 未提交, userId: {}, 渲染字符: {}, 上限: {}",
-                    userId, e.getProjectedChars(), e.getMaxChars());
-            return AgentMemoryOutcome.of(Status.CAPACITY_EXCEEDED);
+            edit = AgentMemoryEdit.plan(active, judgement.decisions(), revision);
         } catch (Exception e) {
             log.warn("长期记忆后台学习读取、仲裁或决策校验失败, 未提交, userId: {}", userId, e);
             return AgentMemoryOutcome.of(Status.FAILED);

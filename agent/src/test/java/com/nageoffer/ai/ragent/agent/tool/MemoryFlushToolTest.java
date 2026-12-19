@@ -75,20 +75,20 @@ class MemoryFlushToolTest {
     }
 
     @Test
-    void shouldRefreshSnapshotAfterWrite() {
+    void shouldKeepPreviousSnapshotWhileApprovalIsPending() {
         AgentMemorySnapshot refreshed = new AgentMemorySnapshot(
-                List.of(new AgentMemoryItem("m-1", "用户穿 XL 码", null, null)));
+                List.of(new AgentMemoryItem("m-1", "用户穿 L 码", null, null)));
         when(memoryFlusher.flush(USER_ID, REQUEST_ID))
                 .thenReturn(new AgentMemoryOutcome(Status.COMMITTED, List.of("修改：用户穿 L 码 → 用户穿 XL 码"), ""));
-        when(memoryFlusher.reloadSnapshot(USER_ID)).thenReturn(refreshed);
         RuntimeContext runtimeContext = newRuntimeContext();
+        runtimeContext.put(AgentUserMemoryMiddleware.SNAPSHOT_KEY, refreshed);
 
         ToolResultBlock result = call(runtimeContext);
 
         assertThat(result.getState()).isEqualTo(ToolResultState.SUCCESS);
-        assertThat(textOf(result)).isEqualTo("整理完成，本次实际发生的记忆变更如下："
+        assertThat(textOf(result)).isEqualTo("以下记忆建议待用户逐条确认，尚未生效。不可声称已保存或已忘记："
                 + "\n- 修改：用户穿 L 码 → 用户穿 XL 码");
-        // 同 call 内后续推理必须看到新视图，否则删掉的条目会在本轮继续注入
+        // 提议不能使待确认的 XL 覆盖已经生效的 L
         assertThat((AgentMemorySnapshot) runtimeContext.get(AgentUserMemoryMiddleware.SNAPSHOT_KEY))
                 .isEqualTo(refreshed);
     }
@@ -100,7 +100,6 @@ class MemoryFlushToolTest {
     void shouldListOnlyWhatWasActuallySaved() {
         when(memoryFlusher.flush(USER_ID, REQUEST_ID))
                 .thenReturn(new AgentMemoryOutcome(Status.COMMITTED, List.of("新增：用户戴眼镜"), ""));
-        when(memoryFlusher.reloadSnapshot(USER_ID)).thenReturn(AgentMemorySnapshot.empty());
 
         String text = textOf(call(newRuntimeContext()));
 
@@ -108,16 +107,16 @@ class MemoryFlushToolTest {
     }
 
     /**
-     * 这次判下来不用改，但别处可能刚改过记忆，本轮快照却是旧的：不管这次改没改库都要重读
+     * 下次推理按集合版本刷新，工具不以全量记录覆盖本轮按需召回的快照
      */
     @Test
-    void shouldRefreshSnapshotEvenWhenNothingChanged() {
+    void shouldLeaveExistingSnapshotUntouchedWhenNothingChanged() {
         AgentMemorySnapshot refreshed = new AgentMemorySnapshot(
                 List.of(new AgentMemoryItem("m-1", "用户戴眼镜", null, null)));
         when(memoryFlusher.flush(USER_ID, REQUEST_ID))
                 .thenReturn(new AgentMemoryOutcome(Status.COMMITTED, List.of(), "戴眼镜已经记着，无需重复新增"));
-        when(memoryFlusher.reloadSnapshot(USER_ID)).thenReturn(refreshed);
         RuntimeContext runtimeContext = newRuntimeContext();
+        runtimeContext.put(AgentUserMemoryMiddleware.SNAPSHOT_KEY, refreshed);
 
         ToolResultBlock result = call(runtimeContext);
 
@@ -133,7 +132,6 @@ class MemoryFlushToolTest {
     void shouldReportEmptyCommitWithJudgeExplanation() {
         when(memoryFlusher.flush(USER_ID, REQUEST_ID)).thenReturn(new AgentMemoryOutcome(Status.COMMITTED, List.of(),
                 "小屏手机偏好已经在有效记忆里，无需重复新增"));
-        when(memoryFlusher.reloadSnapshot(USER_ID)).thenReturn(AgentMemorySnapshot.empty());
 
         ToolResultBlock result = call(newRuntimeContext());
 
@@ -148,7 +146,7 @@ class MemoryFlushToolTest {
      */
     @Test
     void shouldReportFailureForEveryNonWritingOutcome() {
-        List<Status> statuses = List.of(Status.BUSY, Status.CAPACITY_EXCEEDED, Status.FAILED,
+        List<Status> statuses = List.of(Status.BUSY, Status.FAILED,
                 Status.UNKNOWN, Status.DISABLED);
         Map<Status, String> texts = new LinkedHashMap<>();
         for (Status status : statuses) {
@@ -159,7 +157,7 @@ class MemoryFlushToolTest {
             assertThat(result.getState()).as("状态 %s", status).isEqualTo(ToolResultState.ERROR);
             texts.put(status, textOf(result));
         }
-        // 正忙、容量满、失败、结果未知、开关关着各是一回事，同一句话让用户无从下手
+        // 正忙、失败、结果未知、开关关着各是一回事，同一句话让用户无从下手
         assertThat(texts.values()).as("逐结局文案 %s", texts).doesNotHaveDuplicates();
     }
 
@@ -296,10 +294,9 @@ class MemoryFlushToolTest {
     }
 
     @Test
-    void shouldPreserveSuccessfulOutcomeWhenSnapshotRefreshFails() {
+    void shouldNotLoadAllFactsAfterSubmittingProposal() {
         when(memoryFlusher.flush(USER_ID, REQUEST_ID))
                 .thenReturn(new AgentMemoryOutcome(Status.COMMITTED, List.of("新增：用户戴眼镜"), ""));
-        when(memoryFlusher.reloadSnapshot(USER_ID)).thenThrow(new IllegalStateException("快照读取失败"));
         RuntimeContext context = newRuntimeContext();
         AgentMemorySnapshot previous = AgentMemorySnapshot.empty();
         context.put(AgentUserMemoryMiddleware.SNAPSHOT_KEY, previous);
@@ -307,7 +304,9 @@ class MemoryFlushToolTest {
         ToolResultBlock result = call(context);
 
         assertThat(result.getState()).isEqualTo(ToolResultState.SUCCESS);
-        assertThat(textOf(result)).contains("整理完成", "新增：用户戴眼镜");
+        assertThat(textOf(result)).contains("待用户逐条确认", "尚未生效", "新增：用户戴眼镜");
+        org.mockito.Mockito.verify(memoryFlusher).flush(USER_ID, REQUEST_ID);
+        org.mockito.Mockito.verifyNoMoreInteractions(memoryFlusher);
         assertThat((AgentMemorySnapshot) context.get(AgentUserMemoryMiddleware.SNAPSHOT_KEY)).isSameAs(previous);
     }
 
@@ -318,7 +317,6 @@ class MemoryFlushToolTest {
     void shouldReportClearThroughChangeList() {
         when(memoryFlusher.flush(USER_ID, REQUEST_ID)).thenReturn(new AgentMemoryOutcome(Status.COMMITTED,
                 List.of("删除：用户住在上海", "删除：用户喜欢红色", "新增：用户住在南京"), "清空之前的记忆，只留下常驻南京"));
-        when(memoryFlusher.reloadSnapshot(USER_ID)).thenReturn(AgentMemorySnapshot.empty());
 
         String text = textOf(call(newRuntimeContext()));
 
@@ -343,7 +341,6 @@ class MemoryFlushToolTest {
                 seenSpanId.set(Span.current().getSpanContext().getSpanId());
                 return AgentMemoryOutcome.of(Status.COMMITTED);
             });
-            when(memoryFlusher.reloadSnapshot(USER_ID)).thenReturn(AgentMemorySnapshot.empty());
             RuntimeContext runtimeContext = newRuntimeContext();
             runtimeContext.put(AgentToolExecutionFacts.RUNTIME_CONTEXT_KEY,
                     new AgentToolExecutionFacts("run-1", Clock.systemUTC()));

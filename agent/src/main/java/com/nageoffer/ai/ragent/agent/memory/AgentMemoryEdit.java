@@ -31,14 +31,16 @@ import java.util.Set;
  * 先后与冲突由 Judge 判断，这里只校验能不能照做：指错条目、同批重复指认都整批拒绝，不替 Judge 改判
  * 校验通过后去掉没有数据差异的完全重复操作，只写实际变化
  *
- * @param deleteIds 失效的条目：用户要求删除的，以及为腾出容量移除的
+ * @param deleteIds 用户要求删除的条目
  * @param updates   原行改写正文与依据；正文不变时只换依据，不进变更清单
  * @param changes   提交成功后反馈给用户的内容变更清单；只换依据的修改不在其中，所以有写入时也可能为空
  */
 public record AgentMemoryEdit(List<String> deleteIds,
                               List<Update> updates,
                               List<Addition> additions,
-                              List<String> changes) {
+                              List<String> changes,
+                              List<AgentMemoryDecision> effective,
+                              long revision) {
 
     public record Addition(String content, String sourceMessageId, Date expressedAt) {
     }
@@ -47,10 +49,10 @@ public record AgentMemoryEdit(List<String> deleteIds,
     }
 
     /**
-     * active 须按 create_time、id 升序，容量淘汰从最早写入的开始
+     * 提示预算只控制本轮注入，不能淘汰有效记忆
      * 与目标或提交后已有条目完全相同（正文、来源消息、表达时间都一样）的改写和新增没有数据差异，不写也不进清单
      */
-    static AgentMemoryEdit plan(List<AgentMemoryItem> active, List<AgentMemoryDecision> decisions, int maxChars) {
+    static AgentMemoryEdit plan(List<AgentMemoryItem> active, List<AgentMemoryDecision> decisions, long revision) {
         Map<String, AgentMemoryItem> untouched = new LinkedHashMap<>();
         active.forEach(item -> untouched.put(item.id(), item));
         Set<String> targeted = new HashSet<>();
@@ -97,25 +99,12 @@ public record AgentMemoryEdit(List<String> deleteIds,
             changes.add("新增：" + addition.content());
         }
 
-        List<String> written = new ArrayList<>();
-        updates.forEach(update -> written.add(update.content()));
-        newAdditions.forEach(addition -> written.add(addition.content()));
-
-        // 只淘汰这批没有改动的条目，按 create_time 最早写入的先走；原行改写不改 create_time
-        int chars = renderedChars(untouched, written);
-        for (AgentMemoryItem oldest : new ArrayList<>(untouched.values())) {
-            if (chars <= maxChars) {
-                break;
-            }
-            untouched.remove(oldest.id());
-            deleteIds.add(oldest.id());
-            changes.add("容量已满，移除最早的一条：" + oldest.content());
-            chars = renderedChars(untouched, written);
-        }
-        if (chars > maxChars) {
-            throw new AgentMemoryCapacityException(chars, maxChars);
-        }
-        return new AgentMemoryEdit(deleteIds, updates, newAdditions, changes);
+        List<AgentMemoryDecision> effective = decisions.stream().filter(d -> switch (d.action()) {
+            case DELETE -> true;
+            case UPDATE -> updates.stream().anyMatch(u -> u.id().equals(d.targetId()));
+            case ADD -> newAdditions.contains(new Addition(d.content(), d.sourceMessageId(), d.expressedAt()));
+        }).distinct().toList();
+        return new AgentMemoryEdit(deleteIds, updates, newAdditions, changes, effective, revision);
     }
 
     boolean isEmpty() {
@@ -144,13 +133,4 @@ public record AgentMemoryEdit(List<String> deleteIds,
                 && expressedAt.getTime() == item.expressedAt().getTime();
     }
 
-    /**
-     * 与注入同一口径：按提交后的整块记忆渲染计长
-     */
-    private static int renderedChars(Map<String, AgentMemoryItem> untouched, List<String> written) {
-        List<String> contents = new ArrayList<>();
-        untouched.values().forEach(item -> contents.add(item.content()));
-        contents.addAll(written);
-        return AgentMemoryBlock.render(contents).length();
-    }
 }

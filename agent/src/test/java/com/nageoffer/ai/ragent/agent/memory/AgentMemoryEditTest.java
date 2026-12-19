@@ -123,10 +123,10 @@ class AgentMemoryEditTest {
     }
 
     /**
-     * 装不下时从最早写入、这批没改动的条目淘汰；这批改写的条目不会被当成淘汰对象
+     * 整块超出提示预算也保留有效历史
      */
     @Test
-    void shouldEvictOldestUntouchedItemsToMakeRoom() {
+    void shouldKeepUntouchedFactsBeyondPromptBudget() {
         List<AgentMemoryItem> active = List.of(
                 item("m-1", "旧".repeat(100), "1900000000000000001"),
                 item("m-2", "二".repeat(100), "1900000000000000002"),
@@ -137,17 +137,16 @@ class AgentMemoryEditTest {
                 update("m-1", "新".repeat(100), LATER),
                 add("加".repeat(100), LATER)), maxChars);
 
-        assertThat(edit.deleteIds()).containsExactly("m-2");
-        assertThat(edit.changes()).last().isEqualTo("容量已满，移除最早的一条：" + "二".repeat(100));
+        assertThat(edit.deleteIds()).isEmpty();
+        assertThat(edit.effective()).hasSize(2);
     }
 
     @Test
-    void shouldFailWhenNewContentAloneExceedsCapacity() {
+    void shouldKeepIndividualFactsWhenCombinedSizeExceedsPromptBudget() {
         List<AgentMemoryDecision> decisions = List.of(
                 add("甲".repeat(400), LATER), add("乙".repeat(400), LATER));
 
-        assertThatThrownBy(() -> AgentMemoryEdit.plan(List.of(), decisions, 600))
-                .isInstanceOf(AgentMemoryCapacityException.class);
+        assertThat(AgentMemoryEdit.plan(List.of(), decisions, 0).additions()).hasSize(2);
     }
 
     /**
@@ -196,10 +195,10 @@ class AgentMemoryEditTest {
     }
 
     /**
-     * 无变化的改写不算改动：容量淘汰照常从最早的条目开始，它本身也可能被淘汰；同一目标重复指认仍整批拒绝
+     * 无变化的改写不算改动，同一目标重复指认仍整批拒绝
      */
     @Test
-    void noOpUpdateShouldNotProtectFromEvictionAndStillCountsAsTargeted() {
+    void noOpUpdateShouldStillCountAsTargeted() {
         List<AgentMemoryItem> active = List.of(
                 item("m-1", "一".repeat(100), "1900000000000000001"),
                 item("m-2", "二".repeat(100), "1900000000000000002"));
@@ -210,22 +209,22 @@ class AgentMemoryEditTest {
                 update("m-1", "一".repeat(100), own), add("加".repeat(100), LATER)), maxChars);
 
         assertThat(edit.updates()).isEmpty();
-        assertThat(edit.deleteIds()).containsExactly("m-1");
+        assertThat(edit.deleteIds()).isEmpty();
         assertThatThrownBy(() -> AgentMemoryEdit.plan(active, List.of(
                 update("m-1", "一".repeat(100), own), delete("m-1", LATER)), ROOMY))
                 .isInstanceOf(IllegalStateException.class);
     }
 
     static AgentMemoryDecision add(String content, AgentMessageDO source) {
-        return new AgentMemoryDecision(Action.ADD, null, content, source.getId(), source.getCreateTime());
+        return new AgentMemoryDecision(Action.ADD, null, content, source.getId(), source.getCreateTime(), source.getContent());
     }
 
     static AgentMemoryDecision update(String targetId, String content, AgentMessageDO source) {
-        return new AgentMemoryDecision(Action.UPDATE, targetId, content, source.getId(), source.getCreateTime());
+        return new AgentMemoryDecision(Action.UPDATE, targetId, content, source.getId(), source.getCreateTime(), source.getContent());
     }
 
     static AgentMemoryDecision delete(String targetId, AgentMessageDO source) {
-        return new AgentMemoryDecision(Action.DELETE, targetId, null, source.getId(), source.getCreateTime());
+        return new AgentMemoryDecision(Action.DELETE, targetId, null, source.getId(), source.getCreateTime(), source.getContent());
     }
 
     private static AgentMemoryItem item(String id, String content, String sourceMessageId) {

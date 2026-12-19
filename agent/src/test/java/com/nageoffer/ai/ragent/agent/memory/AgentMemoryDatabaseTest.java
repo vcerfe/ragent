@@ -23,6 +23,9 @@ import com.baomidou.mybatisplus.core.toolkit.GlobalConfigUtils;
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import com.baomidou.mybatisplus.spring.MybatisSqlSessionFactoryBean;
 import org.springframework.http.converter.json.Jackson2ObjectMapperBuilder;
+import com.nageoffer.ai.ragent.framework.exception.ClientException;
+import com.nageoffer.ai.ragent.infra.embedding.EmbeddingService;
+import org.springframework.transaction.support.TransactionTemplate;
 import com.nageoffer.ai.ragent.agent.config.AgentProperties;
 import com.nageoffer.ai.ragent.agent.dao.entity.AgentMessageDO;
 import com.nageoffer.ai.ragent.agent.dao.mapper.AgentMemoryCursorMapper;
@@ -84,6 +87,8 @@ class AgentMemoryDatabaseTest {
     private AgentMemoryRepository repository;
     private JdbcTemplate jdbc;
     private AgentMemoryProperties memory;
+    private MemoryLedger ledger;
+    private final EmbeddingService embedding = mock(EmbeddingService.class);
 
     @Configuration(proxyBeanMethods = false)
     @EnableTransactionManagement(proxyTargetClass = true)
@@ -122,9 +127,11 @@ class AgentMemoryDatabaseTest {
         context.register(Transactions.class);
         context.registerBean("transactionManager", DataSourceTransactionManager.class,
                 () -> new DataSourceTransactionManager(source));
+        TransactionTemplate tx = new TransactionTemplate(new DataSourceTransactionManager(source));
+        ledger = new MemoryLedger(jdbc,tx,session.getMapper(AgentMemoryCursorMapper.class),embedding,memory);
         context.registerBean(AgentMemoryRepository.class, () -> new AgentMemoryRepository(
                 session.getMapper(AgentMemoryMapper.class), session.getMapper(AgentMemoryCursorMapper.class),
-                session.getMapper(AgentMessageMapper.class), memory));
+                session.getMapper(AgentMessageMapper.class), memory,ledger));
         context.refresh();
         repository = context.getBean(AgentMemoryRepository.class);
     }
@@ -132,7 +139,8 @@ class AgentMemoryDatabaseTest {
     @AfterAll
     void cleanUp() {
         for (String user : users) {
-            for (String table : List.of("t_agent_memory", "t_agent_message", "t_agent_memory_cursor")) {
+            for (String table : List.of("t_agent_conversation","t_agent_state","t_agent_memory_audit",
+                    "t_agent_memory_proposal", "t_agent_memory", "t_agent_message", "t_agent_memory_cursor")) {
                 jdbc.update("delete from " + table + " where user_id = ?", user);
             }
         }
@@ -152,16 +160,13 @@ class AgentMemoryDatabaseTest {
         AgentMemoryOutcome outcome = flusher(model).flush(seed.user, seed.lastUserMessage);
 
         assertThat(outcome.status()).isEqualTo(AgentMemoryOutcome.Status.COMMITTED);
-        assertThat(outcome.changes()).containsExactly("新增：用户戴眼镜");
+        assertThat(outcome.changes()).singleElement().asString().endsWith(" ADD 用户戴眼镜");
         assertThat(cursor(seed.user)).isNull();
         String material = judgeInput(model).get(1);
         assertThat(material).contains("您平时戴眼镜吗？", "对，一直戴，记住").doesNotContain("我一直喜欢大屏");
-        // 种子消息走库默认时间带微秒，Date 只到毫秒；生产链路的消息时间由应用按毫秒写入
-        Map<String, Object> row = jdbc.queryForMap("select m.source_message_id,"
-                + " m.expressed_at = date_trunc('milliseconds', u.create_time) as same_time"
-                + " from t_agent_memory m join t_agent_message u on u.id = m.source_message_id where m.user_id = ?", seed.user);
-        assertThat(row.get("source_message_id")).isEqualTo(seed.lastUserMessage);
-        assertThat(row.get("same_time")).isEqualTo(true);
+        assertThat(jdbc.queryForObject("select source_id from t_agent_memory_proposal where user_id=? and status='PENDING'",
+                String.class, seed.user)).isEqualTo(seed.lastUserMessage);
+        assertThat(repository.listActiveItems(seed.user)).isEmpty();
     }
 
     /**
@@ -209,7 +214,7 @@ class AgentMemoryDatabaseTest {
         String memoryId = IdWorker.getIdStr();
         jdbc.update("insert into t_agent_memory (id,user_id,content,source_type) values (?,?,?,?)",
                 memoryId, seed.user, "用户住在杭州", "FLUSH");
-        AgentMemoryEdit edit = new AgentMemoryEdit(List.of(memoryId, "missing-id"), List.of(), List.of(), List.of());
+        AgentMemoryEdit edit = AgentMemoryEdit.plan(List.of(), List.of(), 99);
 
         assertThatThrownBy(() -> repository.commitBackground(seed.user, null, seed.lastUserMessage, edit))
                 .isInstanceOf(IllegalStateException.class);
@@ -217,6 +222,81 @@ class AgentMemoryDatabaseTest {
         assertThat(cursor(seed.user)).isNull();
         assertThat(jdbc.queryForObject("select count(*) from t_agent_memory where user_id=? and invalid_at is null",
                 Integer.class, seed.user)).isOne();
+    }
+
+    @Test
+    void rejectionApprovalWithdrawalAndScopeSurviveBackgroundReplay() {
+        Seed seed = seed(List.of(new Step("A","user","我不接受入耳式耳机")));
+        String user = seed.user;
+        String session = seed.conversations.get("A");
+        var first = propose(user,seed.lastUserMessage,"不接受入耳式耳机");
+        assertThat(repository.listActiveItems(user)).isEmpty();
+        assertThatThrownBy(() -> ledger.decide("other",first,new MemoryLedger.Decision("bad",true)))
+                .isInstanceOf(ClientException.class);
+        ledger.decide(user,first,new MemoryLedger.Decision("reject",false));
+        assertThat(proposeAgain(user,seed.lastUserMessage,"用户拒绝入耳式")).isEmpty();
+        String second = insert(user,session,"user","我确实不接受入耳式耳机");
+        String proposal = propose(user,second,"不接受入耳式耳机");
+        var decision = new MemoryLedger.Decision("ok",true);
+        var receipt = ledger.decide(user,proposal,decision);
+        assertThat(ledger.decide(user,proposal,decision)).isEqualTo(receipt);
+        assertThat(ledger.select(user,"耳机","推荐",false,false).excludeInEar()).isTrue();
+        assertThat(ledger.select(user,"耳机","送朋友",true,false).snapshot().hasItems()).isFalse();
+        assertThat(ledger.select(user,"耳机","这次可以",false,true).excludeInEar()).isFalse();
+        assertThat(ledger.select(user,"手机","手机",false,false).excludeInEar()).isFalse();
+        String backlog = insert(user,session,"user","我不要入耳式耳机");
+        ledger.change(user,receipt.factId(),"DELETE",new MemoryLedger.Change("withdraw",1L,null,null,null));
+        assertThat(proposeAgain(user,backlog,"不接受入耳式")).isEmpty();
+        assertThat(ledger.select(user,"耳机","重新选购",false,false).snapshot().hasItems()).isFalse();
+        assertThat(ledger.revision(user)).isEqualTo(2);
+    }
+
+    @Test
+    void exactCosineIsIsolatedByUserVersionAndModelAndDeleteNeedsNoModel() {
+        String user = seed(List.of()).user;
+        String other = seed(List.of()).user;
+        var model = memory.getEmbeddingModel();
+        when(embedding.embed(anyString(),org.mockito.ArgumentMatchers.eq(model))).thenAnswer(call -> {
+            List<Float> values = new ArrayList<>(java.util.Collections.nCopies(1536,0f));
+            values.set(call.<String>getArgument(0).contains("续航") ? 0 : 1,1f);
+            return values;
+        });
+        var a = new MemoryLedger.Change("one",null,"喜欢长续航",MemoryLedger.Kind.PREFER,"耳机");
+        var fact = ledger.change(user,null,"ADD",a);
+        ledger.change(other,null,"ADD",a);
+        ledger.change(user,null,"ADD",new MemoryLedger.Change("two",null,"戴眼镜",MemoryLedger.Kind.FACT,"通用"));
+        var hit = ledger.select(user,"耳机","续航",false,false).snapshot();
+        assertThat(hit.contents()).hasSize(2);
+        assertThat(hit.contents().get(0)).contains("喜欢长续航");
+        assertThatThrownBy(() -> ledger.change(other,fact.factId(),"UPDATE",
+                new MemoryLedger.Change("foreign",1L,"喜欢降噪",MemoryLedger.Kind.PREFER,"耳机")))
+                .isInstanceOf(ClientException.class);
+        ledger.change(user,fact.factId(),"UPDATE",
+                new MemoryLedger.Change("editor",1L,"喜欢降噪",MemoryLedger.Kind.PREFER,"耳机"));
+        assertThatThrownBy(() -> ledger.change(user,fact.factId(),"UPDATE",
+                new MemoryLedger.Change("stale",1L,"喜欢音质",MemoryLedger.Kind.PREFER,"耳机")))
+                .isInstanceOf(ClientException.class);
+        jdbc.update("update t_agent_memory_embedding set space='other' where user_id=?",user);
+        assertThatThrownBy(() -> ledger.select(user,"耳机","续航",false,false))
+                .isInstanceOf(IllegalStateException.class);
+        org.mockito.Mockito.reset(embedding);
+        assertThatThrownBy(() -> ledger.change(user,null,"ADD",new MemoryLedger.Change(
+                "broken",null,"喜欢蓝色",MemoryLedger.Kind.PREFER,"通用"))).isInstanceOf(IllegalStateException.class);
+        ledger.change(user,fact.factId(),"DELETE",new MemoryLedger.Change("remove",2L,null,null,null));
+        assertThat(repository.listActiveItems(user)).hasSize(1);
+        assertThat(jdbc.queryForObject("select count(*) from t_agent_memory_embedding where fact_id=?",
+                Integer.class,fact.factId())).isZero();
+    }
+
+    private String propose(String user,String source,String text) {
+        return proposeAgain(user,source,text).get(0).split(" ")[0];
+    }
+
+    private List<String> proposeAgain(String user,String source,String text) {
+        var add = new AgentMemoryDecision(AgentMemoryDecision.Action.ADD,null,text,source,new java.util.Date(),
+                repository.loadUserMessage(user,source).getContent());
+        return repository.commitFlush(user,AgentMemoryEdit.plan(repository.listActiveItems(user),
+                List.of(add),ledger.revision(user)));
     }
 
     private static final String EMPTY = "{\"decisions\":[],\"explanation\":\"没有需要长期记住的内容\"}";

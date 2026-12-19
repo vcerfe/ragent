@@ -27,7 +27,6 @@ import com.nageoffer.ai.ragent.agent.dao.mapper.AgentMemoryMapper;
 import com.nageoffer.ai.ragent.agent.dao.mapper.AgentMessageMapper;
 import com.nageoffer.ai.ragent.agent.enums.AgentMemorySourceType;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -44,7 +43,6 @@ import java.util.Set;
  * 长期记忆持久化层，主动整理与后台学习共用：读当前记忆与对话原文，以及唯一一份记忆写入逻辑
  * 后台消费游标的读写也在这里，但只有后台流程调用
  */
-@Slf4j
 @Component
 @ConditionalOnAgentEngine
 @RequiredArgsConstructor
@@ -57,29 +55,30 @@ public class AgentMemoryRepository {
     private final AgentMemoryCursorMapper cursorMapper;
     private final AgentMessageMapper messageMapper;
     private final AgentMemoryProperties memoryProperties;
+    private final MemoryLedger ledger;
+
+    public long revision(String userId) {
+        return ledger.revision(userId);
+    }
 
     /**
-     * 注入用的记忆视图；开关关闭与读库异常一律回空快照，注入侧据此透传
+     * 非购物运行的记忆视图同样遵守长期记忆开关和冷记忆过滤。
      */
     public AgentMemorySnapshot loadSnapshot(String userId) {
         if (!memoryProperties.isLongTermEnabled()) {
             return AgentMemorySnapshot.empty();
         }
-        try {
-            return new AgentMemorySnapshot(listActiveItems(userId));
-        } catch (Exception e) {
-            log.warn("长期记忆读取失败, 本次不带记忆块, userId: {}", userId, e);
-            return AgentMemorySnapshot.empty();
-        }
+        return ledger.unscopedSnapshot(userId);
     }
 
     /**
-     * 当前有效条目，按 create_time、id 升序：注入、仲裁、容量淘汰都按这个顺序
+     * 按 create_time、id 升序读取已批准且仍有效的条目，供提炼时核对
      */
     public List<AgentMemoryItem> listActiveItems(String userId) {
         return memoryMapper.selectList(Wrappers.lambdaQuery(AgentMemoryDO.class)
                         .eq(AgentMemoryDO::getUserId, userId)
                         .isNull(AgentMemoryDO::getInvalidAt)
+                        .eq(AgentMemoryDO::getApprovalState, "CONFIRMED")
                         .orderByAsc(AgentMemoryDO::getCreateTime)
                         .orderByAsc(AgentMemoryDO::getId))
                 .stream()
@@ -185,15 +184,15 @@ public class AgentMemoryRepository {
     }
 
     /**
-     * 主动整理的提交：只写本次记忆变更，不碰后台游标
+     * 主动整理只提交待确认建议，不推进后台游标
      */
     @Transactional(rollbackFor = Exception.class)
-    public void commitFlush(String userId, AgentMemoryEdit edit) {
-        applyEdit(userId, AgentMemorySourceType.FLUSH, edit);
+    public List<String> commitFlush(String userId, AgentMemoryEdit edit) {
+        return ledger.propose(userId, AgentMemorySourceType.FLUSH.name(), edit);
     }
 
     /**
-     * 后台学习的提交：游标还停在 expectedCursor 才推进到 nextCursor，再写本批变更，两件事同一个事务
+     * 后台学习的提交：游标还停在 expectedCursor 才推进到 nextCursor，再写本批建议，两件事同一个事务
      * 游标没推动返回 false 且什么都没写
      */
     @Transactional(rollbackFor = Exception.class)
@@ -201,43 +200,7 @@ public class AgentMemoryRepository {
         if (cursorMapper.advance(userId, expectedCursor, nextCursor) != 1) {
             return false;
         }
-        applyEdit(userId, AgentMemorySourceType.BACKGROUND, edit);
+        ledger.propose(userId, AgentMemorySourceType.BACKGROUND.name(), edit);
         return true;
-    }
-
-    /**
-     * 记忆写入只有这一份，运行在调用方的事务里；任何一步落空都抛出，整批回滚
-     */
-    private void applyEdit(String userId, AgentMemorySourceType sourceType, AgentMemoryEdit edit) {
-        for (String id : edit.deleteIds()) {
-            requireHit(memoryMapper.invalidate(userId, id), "删除 " + id);
-        }
-        for (AgentMemoryEdit.Update update : edit.updates()) {
-            requireHit(memoryMapper.updateContent(userId, update.id(), update.content(), sourceType.name(),
-                    update.sourceMessageId(), update.expressedAt()), "修改 " + update.id());
-        }
-        for (AgentMemoryEdit.Addition addition : edit.additions()) {
-            insert(userId, addition, sourceType);
-        }
-    }
-
-    private void insert(String userId, AgentMemoryEdit.Addition addition, AgentMemorySourceType sourceType) {
-        int insert = memoryMapper.insert(AgentMemoryDO.builder()
-                .userId(userId)
-                .content(addition.content())
-                .sourceType(sourceType.name())
-                .sourceMessageId(addition.sourceMessageId())
-                .expressedAt(addition.expressedAt())
-                .build());
-        requireHit(insert, "新增");
-    }
-
-    /**
-     * 条件更新没命中，说明目标不存在、不属于该用户或已经失效，这批不能只写一半
-     */
-    private static void requireHit(int actual, String what) {
-        if (actual != 1) {
-            throw new IllegalStateException("长期记忆" + what + "影响行数 " + actual + ", 预期 1");
-        }
     }
 }

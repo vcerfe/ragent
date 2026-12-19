@@ -65,7 +65,7 @@ public enum AgentPromptSlot {
             "WorkFlow 模式不沉淀跨会话事实",
             Set.of("{memory_max_chars}"),
             "作为系统消息发送，已有记忆与带真实 id、时间的原始消息序列化成一个 JSON 对象作为一条用户消息传入，主动整理与后台学习共用；"
-                    + "产物是 ADD/UPDATE/DELETE 决策加 explanation 的 JSON 对象，决策由代码校验后写库，任何一条不合法整批作废，explanation 交给主 Agent 作回答依据；"
+                    + "产物是含 quote 原文依据的 ADD/UPDATE/DELETE 建议及 explanation，建议通过校验后待用户确认，任何一条不合法整批作废；"
                     + "写清什么该记、什么不该记、怎么指认已有条目与来源、表达先后怎么比、清空怎么折算成逐条删除，不要在这里规定回答风格"),
 
     /**
@@ -76,7 +76,7 @@ public enum AgentPromptSlot {
             "WorkFlow 模式不注册记忆整理工具",
             Set.of(),
             "模型靠它判断这轮要不要整理记忆，此时还看不到整理结果；"
-                    + "「记住」「忘掉」「清空全部」三类场景都要写到，具体记什么忘什么由抽取环节判断"),
+                    + "「记住」「忘掉」「清空全部」都生成待确认建议，工具成功不代表长期事实已改变"),
 
     /**
      * 意图模板优先的条件以 RAGPromptService#configuredTemplate 为准，提醒文案随它改

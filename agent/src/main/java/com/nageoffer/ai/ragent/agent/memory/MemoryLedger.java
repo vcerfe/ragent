@@ -69,6 +69,72 @@ public class MemoryLedger {
                 Long.class, user);
     }
 
+    // 同一个原始表达在主动整理和后续批次之间共享来源键。
+    List<String> propose(String user, String origin, AgentMemoryEdit edit) {
+        if (lock(user) != edit.revision()) {
+            throw new IllegalStateException("提炼期间记忆版本已变更");
+        }
+        List<String> submitted = new ArrayList<>();
+        for (AgentMemoryDecision decision : edit.effective()) {
+            var source = db.queryForMap("""
+                    select conversation_id,content,create_time from t_agent_message
+                    where id=? and user_id=? and role='user' and deleted=0 for share
+                    """, decision.sourceMessageId(), user);
+            String raw = (String) source.get("content");
+            String quote = decision.quote();
+            if (quote == null || quote.isBlank() || !raw.contains(quote)) {
+                throw new IllegalStateException("建议来源已变化");
+            }
+            int start = raw.indexOf(quote);
+            String action = decision.action().name();
+            String target = decision.targetId();
+            Map<String,Object> old = target == null ? Map.of() : active(user, target);
+            String content = decision.content() == null ? (String) old.get("content") : decision.content();
+            String scope = content.matches("(?s).*(耳机|入耳|头戴式).*") ? "耳机" : "通用";
+            Kind kind = content.matches("(?s).*(不接受|不要|拒绝|不喜欢|排斥|不能用).*") ? Kind.AVOID
+                    : content.matches("(?s).*(喜欢|偏好|优先).*") ? Kind.PREFER : Kind.FACT;
+            // 同一正文的再次表达仍需本人批准。不能仅凭向量相似或同一主题激活其他事实。
+            if ("ADD".equals(action)) {
+                var matches = db.queryForList("""
+                        select id from t_agent_memory where user_id=? and scope=? and content=?
+                          and invalid_at is null and approval_state='CONFIRMED'
+                        """, String.class, user, scope, content);
+                if (matches.size() > 1) throw new ClientException("同一偏好有多条记录，请按编号确认");
+                if (matches.size() == 1) {
+                    target = matches.get(0);
+                    old = active(user, target);
+                }
+            }
+            if (target != null && !"DELETE".equals(action) && content.equals(old.get("content"))) {
+                if (decision.sourceMessageId().equals(old.get("source_message_id"))
+                        || (old.get("expressed_at") instanceof java.util.Date last
+                        && ((java.util.Date)source.get("create_time")).before(last))) continue;
+                action = "REINFORCE";
+                kind = Kind.valueOf((String) old.get("kind"));
+                scope = (String) old.get("scope");
+            }
+            String topic = target == null ? topic(content, scope) : (String) old.get("topic");
+            String key = DigestUtil.sha256Hex(decision.sourceMessageId() + "/" + topic
+                    + (target == null ? "" : "/" + target));
+            boolean transientOnly = raw.matches("(?s).*(帮朋友|送给|给朋友|这一次|这次|假如|如果).*")
+                    && !quote.matches("(?s).*(我自己|本人|一直|长期|以后都).*");
+            String id = IdUtil.getSnowflakeNextIdStr();
+            int inserted = db.update("""
+                    insert into t_agent_memory_proposal(id,user_id,conversation_id,source_key,source_id,origin,
+                        action,target_id,target_version,content,kind,scope,topic,status,source_start,source_length,source_digest)
+                    select ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                    where not exists (select 1 from t_agent_memory_audit where user_id=? and topic=? and cutoff>=?)
+                    on conflict (user_id,source_key) do nothing
+                    """, id,user,source.get("conversation_id"),key,decision.sourceMessageId(),origin,action,
+                    target,old.get("version"),content,kind.name(),scope,topic,transientOnly ? "NO_CHANGE" : "PENDING",
+                    start,quote.length(),DigestUtil.sha256Hex(raw),user,topic,decision.sourceMessageId());
+            if (inserted == 1 && !transientOnly) {
+                submitted.add(id + " " + action + " " + content);
+            }
+        }
+        return submitted;
+    }
+
     static String topic(String content, String scope) {
         if (content.contains("半入耳")) return "耳机/半入耳式";
         if (content.contains("入耳")) return "耳机/入耳式";

@@ -201,21 +201,25 @@ public class AgentMemoryJudge {
     }
 
     /**
-     * 模型只选来源消息 id，表达时间取那条消息的入库时间，不信模型写的时间
+     * 按真实用户消息校验引用原文，表达时间取消息入库时间
      */
     private AgentMemoryDecision toDecision(DecisionOutput output, List<AgentMessageDO> sourceMessages) {
         String action = StrUtil.trimToEmpty(output.action()).toUpperCase();
         String targetId = StrUtil.trimToNull(output.id());
         String content = StrUtil.trimToNull(output.content());
         AgentMessageDO source = requireSource(output.sourceMessageId(), sourceMessages);
+        String quote = StrUtil.blankToDefault(output.quote(), source.getContent());
+        if (StrUtil.isBlank(quote) || !source.getContent().contains(quote)) {
+            throw new IllegalStateException("记忆依据不是来源消息中的连续原文");
+        }
         return switch (action) {
             case "ADD" -> new AgentMemoryDecision(AgentMemoryDecision.Action.ADD, null,
-                    require(content, "ADD 缺少 content"), source.getId(), source.getCreateTime());
+                    require(content, "ADD 缺少 content"), source.getId(), source.getCreateTime(), quote);
             case "UPDATE" -> new AgentMemoryDecision(AgentMemoryDecision.Action.UPDATE,
                     require(targetId, "UPDATE 缺少 id"), require(content, "UPDATE 缺少 content"),
-                    source.getId(), source.getCreateTime());
+                    source.getId(), source.getCreateTime(), quote);
             case "DELETE" -> new AgentMemoryDecision(AgentMemoryDecision.Action.DELETE,
-                    require(targetId, "DELETE 缺少 id"), null, source.getId(), source.getCreateTime());
+                    require(targetId, "DELETE 缺少 id"), null, source.getId(), source.getCreateTime(), quote);
             default -> throw new IllegalStateException("长期记忆裁决给出未知动作: " + action);
         };
     }
@@ -254,7 +258,7 @@ public class AgentMemoryJudge {
     record Output(List<DecisionOutput> decisions, String explanation) {
     }
 
-    record DecisionOutput(String action, String id, String content, String sourceMessageId) {
+    record DecisionOutput(String action, String id, String content, String sourceMessageId, String quote) {
     }
 
     /**

@@ -25,7 +25,8 @@ import java.util.Date;
  * @param sourceMessageId 依据的真实用户消息 id，模型选的
  * @param expressedAt     那条消息的入库时间，由程序按 id 查到，不是模型写的
  */
-public record AgentMemoryDecision(Action action, String targetId, String content, String sourceMessageId, Date expressedAt) {
+public record AgentMemoryDecision(Action action, String targetId, String content, String sourceMessageId, Date expressedAt,
+                                  String quote) {
 
     public enum Action {
 

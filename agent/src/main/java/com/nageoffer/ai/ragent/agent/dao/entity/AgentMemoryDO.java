@@ -54,6 +54,8 @@ public class AgentMemoryDO {
      */
     private String sourceType;
 
+    private String approvalState;
+
     /**
      * 为空即 ACTIVE，注入与仲裁都只看这一列
      */

@@ -159,6 +159,16 @@ class AgentMemoryJudgeTest {
      * 模型只给来源 id；决策的 id 与表达时间取自那条原始消息，结论带着判定说明
      */
     @Test
+    void rejectsInventedSourceQuote() {
+        answer("""
+                {"decisions":[{"action":"ADD","content":"用户戴眼镜","sourceMessageId":"1900000000000000030",
+                 "quote":"我的眼镜是蓝色"}],"explanation":"用户提及眼镜"}
+                """);
+        assertThatThrownBy(() -> judge.judgeFlush(List.of(), REQUEST, List.of(), List.of()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("连续原文");
+    }
+
+    @Test
     void shouldTakeSourceIdAndTimeFromOriginalMessage() {
         answer("{\"decisions\":[{\"action\":\"ADD\",\"content\":\"用户戴眼镜\",\"sourceMessageId\":\"" + REQUEST.getId() + "\"},"
                 + "{\"action\":\"update\",\"id\":\"m-7\",\"content\":\"用户常驻杭州\",\"sourceMessageId\":\"" + REQUEST.getId() + "\"},"

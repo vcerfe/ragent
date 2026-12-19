@@ -95,10 +95,11 @@ class AgentMemoryFlusherTest {
         when(memoryJudge.judgeFlush(List.of(), REQUEST, List.of(), List.of()))
                 .thenReturn(new AgentMemoryJudgement(List.of(AgentMemoryEditTest.add("用户戴眼镜", source)), "戴眼镜是稳定信息"));
 
+        when(memoryRepository.commitFlush(eq(USER_ID), any())).thenReturn(List.of("p1 ADD 用户戴眼镜"));
         AgentMemoryOutcome outcome = flusher.flush(USER_ID, REQUEST.getId());
 
         assertThat(outcome.status()).isEqualTo(Status.COMMITTED);
-        assertThat(outcome.changes()).containsExactly("新增：用户戴眼镜");
+        assertThat(outcome.changes()).containsExactly("p1 ADD 用户戴眼镜");
         assertThat(outcome.explanation()).isEqualTo("戴眼镜是稳定信息");
         ArgumentCaptor<AgentMemoryEdit> edit = ArgumentCaptor.forClass(AgentMemoryEdit.class);
         verify(memoryRepository).commitFlush(eq(USER_ID), edit.capture());
@@ -201,11 +202,4 @@ class AgentMemoryFlusherTest {
         assertThat(outcome.changes()).isEmpty();
     }
 
-    @Test
-    void reloadShouldBeEmptyWhenDisabled() {
-        memoryProperties.setLongTermEnabled(false);
-
-        assertThat(flusher.reloadSnapshot(USER_ID).hasItems()).isFalse();
-        verifyNoInteractions(memoryRepository);
-    }
 }

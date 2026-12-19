@@ -21,7 +21,6 @@ import cn.hutool.core.util.StrUtil;
 import com.nageoffer.ai.ragent.agent.memory.AgentMemoryOutcome;
 import com.nageoffer.ai.ragent.agent.memory.AgentMemoryOutcome.Status;
 import com.nageoffer.ai.ragent.agent.memory.AgentMemoryFlusher;
-import com.nageoffer.ai.ragent.agent.memory.AgentUserMemoryMiddleware;
 import com.nageoffer.ai.ragent.agent.trace.AgentToolBodyTracer;
 import com.nageoffer.ai.ragent.agent.trace.AgentTraceContextKeys;
 import io.agentscope.core.agent.RuntimeContext;
@@ -98,7 +97,6 @@ public class MemoryFlushTool implements AgentTool {
 
         try {
             AgentMemoryOutcome outcome = memoryFlusher.flush(userId, requestMessageId);
-            refreshSnapshot(context, userId);
 
             log.info("记忆整理完成, userId={}, conversationId={}, status={}, 内容变更={}",
                     userId, conversationId, outcome.status(), outcome.changes().size());
@@ -116,31 +114,19 @@ public class MemoryFlushTool implements AgentTool {
     }
 
     /**
-     * 刷新与提交分开：刷新失败只让本轮后续推理看到旧视图，不改变整理结局
-     */
-    private void refreshSnapshot(RuntimeContext runtimeContext, String userId) {
-        try {
-            runtimeContext.put(AgentUserMemoryMiddleware.SNAPSHOT_KEY, memoryFlusher.reloadSnapshot(userId));
-        } catch (Exception e) {
-            log.warn("长期记忆快照刷新失败, 当前会话记忆视图未更新, userId={}", userId, e);
-        }
-    }
-
-    /**
      * 只有 COMMITTED 返回 SUCCESS；不设置 default，确保新增枚举值时编译器提示未覆盖
-     * 只报已提交的变更与判定说明，怎么据此回答用户写在工具声明里，不在每次结果里重复
+     * 返回的变更清单只表示待确认的建议
      */
     private ToolResultBlock render(String toolCallId, AgentMemoryOutcome outcome) {
         Status status = outcome.status();
         String text = switch (status) {
             case COMMITTED -> (outcome.changes().isEmpty()
                     ? "整理完成，这次没有产生记忆变更。"
-                    : "整理完成，本次实际发生的记忆变更如下：\n- " + String.join("\n- ", outcome.changes()))
+                    : "以下记忆建议待用户逐条确认，尚未生效。不可声称已保存或已忘记：\n- " + String.join("\n- ", outcome.changes()))
                     + explanationOf(outcome);
             case NOTHING_PENDING, BELOW_THRESHOLD -> throw new IllegalStateException(
                     "记忆整理工具收到只属于后台学习的结局: " + status);
             case BUSY -> "另一次记忆整理正在进行，这次调用没有执行新的记忆变更";
-            case CAPACITY_EXCEEDED -> "这次要记下的内容超出了长期记忆的容量上限，这次没有写入任何变更";
             case DISABLED -> "长期记忆功能当前未开启，本次内容不会被记住";
             case FAILED -> "记忆整理没有完成（读取、判断或校验未通过），这次没有写入任何变更";
             case UNKNOWN -> "记忆整理的提交结果无法确认，可能已写入也可能没有";

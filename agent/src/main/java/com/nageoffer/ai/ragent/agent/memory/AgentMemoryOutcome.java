@@ -20,7 +20,7 @@ package com.nageoffer.ai.ragent.agent.memory;
 import java.util.List;
 
 /**
- * 一次整理的结局：状态说明有没有提交，changes 是已提交的实际变更，explanation 是 Judge 的判定说明
+ * 一次整理的结局：状态说明有没有提交，changes 是本轮提议的变更（尚未生效），explanation 是 Judge 的判定说明
  * 没提交时两者都为空，不把 Judge 的计划当成已完成的操作
  */
 public record AgentMemoryOutcome(Status status, List<String> changes, String explanation) {
@@ -48,7 +48,7 @@ public record AgentMemoryOutcome(Status status, List<String> changes, String exp
         BELOW_THRESHOLD,
 
         /**
-         * 本次处理成功：可能写了记忆，也可能合法地不改；changes 只列内容变更，为空时原因看 explanation
+         * 本次整理提交成功，长期事实仍须经用户确认
          */
         COMMITTED,
 
@@ -56,11 +56,6 @@ public record AgentMemoryOutcome(Status status, List<String> changes, String exp
          * 读取、模型调用或解析失败，决策不合执行要求被整批拒绝，或后台提交时游标已被推过，确认什么都没写
          */
         FAILED,
-
-        /**
-         * 本批新内容自身超出容量上限，什么都没写
-         */
-        CAPACITY_EXCEEDED,
 
         /**
          * 提交调用抛出异常，库里是否已写入无法确认
