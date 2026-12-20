@@ -22,6 +22,10 @@ import com.baomidou.mybatisplus.core.config.GlobalConfig;
 import com.baomidou.mybatisplus.core.toolkit.GlobalConfigUtils;
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import com.baomidou.mybatisplus.spring.MybatisSqlSessionFactoryBean;
+import com.nageoffer.ai.ragent.agent.controller.AgentMemoryController;
+import com.nageoffer.ai.ragent.framework.context.LoginUser;
+import com.nageoffer.ai.ragent.framework.context.UserContext;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.http.converter.json.Jackson2ObjectMapperBuilder;
 import com.nageoffer.ai.ragent.framework.exception.ClientException;
 import com.nageoffer.ai.ragent.infra.embedding.EmbeddingService;
@@ -72,6 +76,10 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * 真实 PostgreSQL 上的批次机制：门槛按用户跨会话累计，A→B→A 的积压是一批、一次仲裁
@@ -88,6 +96,7 @@ class AgentMemoryDatabaseTest {
     private JdbcTemplate jdbc;
     private AgentMemoryProperties memory;
     private MemoryLedger ledger;
+    private ShoppingContext shopping;
     private final EmbeddingService embedding = mock(EmbeddingService.class);
 
     @Configuration(proxyBeanMethods = false)
@@ -132,7 +141,10 @@ class AgentMemoryDatabaseTest {
         context.registerBean(AgentMemoryRepository.class, () -> new AgentMemoryRepository(
                 session.getMapper(AgentMemoryMapper.class), session.getMapper(AgentMemoryCursorMapper.class),
                 session.getMapper(AgentMessageMapper.class), memory,ledger));
+        context.registerBean(ShoppingContext.class, () -> new ShoppingContext(jdbc, tx,
+                Jackson2ObjectMapperBuilder.json().build(), ledger));
         context.refresh();
+        shopping=context.getBean(ShoppingContext.class);
         repository = context.getBean(AgentMemoryRepository.class);
     }
 
@@ -288,6 +300,184 @@ class AgentMemoryDatabaseTest {
                 Integer.class,fact.factId())).isZero();
     }
 
+    private void prepareDecayEmbeddings() {
+        org.mockito.Mockito.reset(embedding);
+        when(embedding.embed(anyString(), org.mockito.ArgumentMatchers.eq(memory.getEmbeddingModel())))
+                .thenAnswer(call -> {
+                    // 查询向量和红色相同，白色与查询正交，确保新白色能反超旧红色。
+                    var vector = new ArrayList<>(java.util.Collections.nCopies(1536, 0f));
+                    vector.set(call.<String>getArgument(0).contains("白色") ? 1 : 0, 1f);
+                    return vector;
+                });
+    }
+
+    private void age(String fact, int days) {
+        assertThat(jdbc.update("""
+                update t_agent_memory set last_activated_at=now() - ? * interval '1 day' where id=?
+                """, days, fact)).isOne();
+    }
+
+    private Map<?,?> listed(String user, String fact) {
+        return ((List<?>) ledger.list(user).get("active")).stream()
+                .map(Map.class::cast).filter(row -> fact.equals(row.get("id"))).findFirst().orElseThrow();
+    }
+
+    @Test
+    void rankBeforeLimitingAndKeepAvoidEvenWhenAllOtherMemoriesAreCold() {
+        prepareDecayEmbeddings();
+        String user = seed(List.of()).user;
+        var red = ledger.change(user,null,"ADD",new MemoryLedger.Change(
+                "red",null,"我喜欢红色耳机",MemoryLedger.Kind.PREFER,"耳机"));
+        var white = ledger.change(user,null,"ADD",new MemoryLedger.Change(
+                "white",null,"我喜欢白色耳机",MemoryLedger.Kind.PREFER,"耳机"));
+        var restriction = ledger.change(user,null,"ADD",new MemoryLedger.Change(
+                "no",null,"不接受入耳式耳机",MemoryLedger.Kind.AVOID,"耳机"));
+        age(red.factId(),180);
+        age(restriction.factId(),1500);
+        int previous = memory.getRecallTopK();
+        try {
+            memory.setRecallTopK(1);
+            var chosen = ledger.select(user,"耳机","挑选",false,false);
+            assertThat(chosen.excludeInEar()).isTrue();
+            assertThat(chosen.snapshot().contents()).hasSize(2);
+            assertThat(chosen.snapshot().contents().get(1)).contains("白色");
+            assertThat(listed(user,red.factId()).get("tier")).isEqualTo("WARM");
+            assertThat(listed(user,restriction.factId()).get("tier")).isEqualTo("PROTECTED");
+            memory.getDecay().setEnabled(false);
+            assertThat(ledger.select(user,"耳机","挑选",false,false).snapshot().contents().get(1)).contains("红色");
+        } finally {
+            memory.getDecay().setEnabled(true);
+            memory.setRecallTopK(previous);
+        }
+
+        age(red.factId(),300);
+        age(white.factId(),300);
+        org.mockito.Mockito.reset(embedding);
+        assertThat(ledger.select(user,"耳机","挑选",false,false).snapshot().contents()).hasSize(1);
+        assertThat(ledger.select(user,"耳机","送朋友",true,false).snapshot().hasItems()).isFalse();
+        assertThat(ledger.select(user,"耳机","允许入耳式",false,true).snapshot().hasItems()).isFalse();
+        assertThat(repository.loadSnapshot(user).contents()).hasSize(1);
+        assertThat(repository.listActiveItems(user)).hasSize(3);
+        assertThat(listed(user,red.factId()).get("tier")).isEqualTo("COLD");
+        assertThat(ledger.revision(user)).isEqualTo(3);
+        org.mockito.Mockito.verifyNoInteractions(embedding);
+    }
+
+    @Test
+    void manualReinforcementRestoresRecallWithoutReembeddingAndUpdatesOpenTask() {
+        prepareDecayEmbeddings();
+        Seed seed = seed(List.of(new Step("A","user","我自己想买耳机")));
+        String user = seed.user;
+        var id = ledger.change(user,null,"ADD",new MemoryLedger.Change(
+                "add",null,"我喜欢红色耳机",MemoryLedger.Kind.PREFER,"耳机")).factId();
+        age(id,365);
+        var run = shopping.open(user, conversation(seed), "run1",seed.lastUserMessage,false);
+        assertThat(run.recall().hasItems()).isFalse();
+
+        org.mockito.Mockito.reset(embedding);
+        var request = new MemoryLedger.Reinforcement("again",1L);
+        assertThatThrownBy(() -> ledger.reinforce(seed(List.of()).user,id,request))
+                .isInstanceOf(ClientException.class);
+        var receipt = ledger.reinforce(user,id,request);
+        assertThat(receipt.operation()).isEqualTo("REINFORCE");
+        assertThat(receipt.version()).isEqualTo(2);
+        assertThat(ledger.reinforce(user,id,request)).isEqualTo(receipt);
+        assertThatThrownBy(() -> ledger.reinforce(user,id,new MemoryLedger.Reinforcement("stale",1L)))
+                .isInstanceOf(ClientException.class);
+        org.mockito.Mockito.verifyNoInteractions(embedding);
+        assertThat(ledger.revision(user)).isEqualTo(2);
+        var record = listed(user,id);
+        assertThat(record.get("tier")).isEqualTo("HOT");
+        assertThat(record.get("reinforcement_count")).isEqualTo(1);
+        assertThat(((Number)record.get("confidence")).doubleValue()).isGreaterThan(0.999);
+        prepareDecayEmbeddings();
+        assertThat(run.recall().contents().get(0)).contains("红色");
+        ledger.change(user,id,"UPDATE",new MemoryLedger.Change(
+                "blue",2L,"我喜欢蓝色耳机",MemoryLedger.Kind.PREFER,"耳机"));
+        assertThat(listed(user,id).get("reinforcement_count")).isEqualTo(0);
+        ledger.change(user,id,"DELETE",new MemoryLedger.Change("remove",3L,null,null,null));
+        assertThatThrownBy(() -> ledger.reinforce(user,id,new MemoryLedger.Reinforcement("gone",4L)))
+                .isInstanceOf(ClientException.class);
+        assertThat(run.recall().hasItems()).isFalse();
+    }
+
+    @Test
+    void repeatedExpressionNeedsApprovalAndReplayingTheSourceCannotReinforceTwice() {
+        prepareDecayEmbeddings();
+        String content = "我喜欢白色耳机";
+        Seed seed = seed(List.of(new Step("A","user",content)));
+        String user = seed.user;
+        String first = propose(user,seed.lastUserMessage,content);
+        String id = ledger.decide(user,first,new MemoryLedger.Decision("ok",true)).factId();
+        age(id,400);
+        String session = seed.conversations.get("A");
+        String temporary = insert(user,session,"user","这次给朋友买白色耳机");
+        assertThat(proposeAgain(user,temporary,content)).isEmpty();
+        String second = insert(user,session,"user",content);
+        String reject = propose(user,second,content);
+        ledger.decide(user,reject,new MemoryLedger.Decision("no",false));
+        assertThat(proposeAgain(user,second,content)).isEmpty();
+        assertThat(listed(user,id).get("tier")).isEqualTo("COLD");
+
+        String third = insert(user,session,"user",content);
+        var decision = new AgentMemoryDecision(AgentMemoryDecision.Action.UPDATE,id,content,third,
+                new java.util.Date(),content);
+        var edit = AgentMemoryEdit.plan(repository.listActiveItems(user),List.of(decision),ledger.revision(user));
+        var proposal = repository.commitFlush(user,edit).get(0).split(" ");
+        assertThat(proposal[1]).isEqualTo("REINFORCE");
+        assertThat(ledger.select(user,"耳机","选耳机",false,false).snapshot().hasItems()).isFalse();
+        assertThat(ledger.decide(user,proposal[0],new MemoryLedger.Decision("yes",true)).factId()).isEqualTo(id);
+        assertThat(proposeAgain(user,third,content)).isEmpty();
+        assertThat(repository.listActiveItems(user)).hasSize(1);
+        assertThat(listed(user,id).get("reinforcement_count")).isEqualTo(1);
+        assertThat(ledger.select(user,"耳机","选耳机",false,false).snapshot().contents().get(0)).contains("白色");
+    }
+
+    @Test
+    void reinforcementRollsBackWhenTheVectorIsStale() {
+        prepareDecayEmbeddings();
+        String user = seed(List.of()).user;
+        var id = ledger.change(user,null,"ADD",new MemoryLedger.Change(
+                "one",null,"戴眼镜",MemoryLedger.Kind.FACT,"通用")).factId();
+        age(id,1200);
+        jdbc.update("update t_agent_memory_embedding set digest='obsolete' where fact_id=?",id);
+        assertThatThrownBy(() -> ledger.reinforce(user,id,new MemoryLedger.Reinforcement("again",1L)))
+                .isInstanceOf(ClientException.class);
+        assertThat(listed(user,id).get("tier")).isEqualTo("COLD");
+        assertThat(ledger.revision(user)).isOne();
+        assertThat(jdbc.queryForObject("select count(*) from t_agent_memory_audit where user_id=?",
+                Integer.class,user)).isOne();
+    }
+
+    @Test
+    void memoryEndpointsShowColdFactsAndAllowExplicitReactivation() throws Exception {
+        prepareDecayEmbeddings();
+        String user = seed(List.of()).user;
+        String id = ledger.change(user,null,"ADD",new MemoryLedger.Change(
+                "red",null,"我喜欢红色耳机",MemoryLedger.Kind.PREFER,"耳机")).factId();
+        age(id,300);
+        var mvc = MockMvcBuilders.standaloneSetup(new AgentMemoryController(ledger,shopping)).build();
+        UserContext.set(LoginUser.builder().userId(user).build());
+        try {
+            mvc.perform(get("/agent/v1/memories"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.active[0].tier").value("COLD"))
+                    .andExpect(jsonPath("$.data.active[0].half_life_days").value(90))
+                    .andExpect(jsonPath("$.data.active[0].confidence").isNumber());
+            mvc.perform(post("/agent/v1/memories/{id}/reinforce",id)
+                            .contentType("application/json")
+                            .content("{\"requestId\":\"confirm-red-1\",\"version\":1}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.operation").value("REINFORCE"))
+                    .andExpect(jsonPath("$.data.version").value(2));
+            mvc.perform(get("/agent/v1/memories"))
+                    .andExpect(jsonPath("$.data.active[0].tier").value("HOT"))
+                    .andExpect(jsonPath("$.data.active[0].reinforcement_count").value(1));
+        } finally {
+            UserContext.clear();
+        }
+    }
+
     private String propose(String user,String source,String text) {
         return proposeAgain(user,source,text).get(0).split(" ")[0];
     }
@@ -297,6 +487,13 @@ class AgentMemoryDatabaseTest {
                 repository.loadUserMessage(user,source).getContent());
         return repository.commitFlush(user,AgentMemoryEdit.plan(repository.listActiveItems(user),
                 List.of(add),ledger.revision(user)));
+    }
+
+    private String conversation(Seed seed) {
+        String id = seed.conversations.get("A");
+        jdbc.update("insert into t_agent_conversation(id,user_id,conversation_id,title) values(?,?,?,?)",
+                id,seed.user,id,"测试会话");
+        return id;
     }
 
     private static final String EMPTY = "{\"decisions\":[],\"explanation\":\"没有需要长期记住的内容\"}";
