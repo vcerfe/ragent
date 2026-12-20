@@ -29,6 +29,24 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.http.converter.json.Jackson2ObjectMapperBuilder;
 import com.nageoffer.ai.ragent.framework.exception.ClientException;
 import com.nageoffer.ai.ragent.infra.embedding.EmbeddingService;
+import io.agentscope.core.message.MsgRole;
+import com.nageoffer.ai.ragent.agent.tool.AgentMcpClients.RemoteTool;
+import com.nageoffer.ai.ragent.agent.tool.AgentToolCatalog.McpToolBinding;
+import com.nageoffer.ai.ragent.agent.tool.ConversationProductTool;
+import com.nageoffer.ai.ragent.agent.tool.McpToolProxy;
+import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.tool.mcp.McpClientWrapper;
+import io.modelcontextprotocol.spec.McpSchema;
+import io.agentscope.core.state.AgentState;
+import io.agentscope.core.middleware.ReasoningInput;
+import com.nageoffer.ai.ragent.agent.dao.mapper.AgentStateMapper;
+import com.nageoffer.ai.ragent.agent.dao.mapper.AgentContextCompactionMapper;
+import com.nageoffer.ai.ragent.agent.state.PgAgentStateStore;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
 import org.springframework.transaction.support.TransactionTemplate;
 import com.nageoffer.ai.ragent.agent.config.AgentProperties;
 import com.nageoffer.ai.ragent.agent.dao.entity.AgentMessageDO;
@@ -126,6 +144,8 @@ class AgentMemoryDatabaseTest {
         configuration.addMapper(AgentMemoryMapper.class);
         configuration.addMapper(AgentMemoryCursorMapper.class);
         configuration.addMapper(AgentMessageMapper.class);
+        configuration.addMapper(AgentStateMapper.class);
+        configuration.addMapper(AgentContextCompactionMapper.class);
         MybatisSqlSessionFactoryBean factory = new MybatisSqlSessionFactoryBean();
         factory.setDataSource(source);
         factory.setConfiguration(configuration);
@@ -143,6 +163,8 @@ class AgentMemoryDatabaseTest {
                 session.getMapper(AgentMessageMapper.class), memory,ledger));
         context.registerBean(ShoppingContext.class, () -> new ShoppingContext(jdbc, tx,
                 Jackson2ObjectMapperBuilder.json().build(), ledger));
+        context.registerBean(PgAgentStateStore.class, () -> new PgAgentStateStore(
+                session.getMapper(AgentStateMapper.class),session.getMapper(AgentContextCompactionMapper.class)));
         context.refresh();
         shopping=context.getBean(ShoppingContext.class);
         repository = context.getBean(AgentMemoryRepository.class);
@@ -494,6 +516,223 @@ class AgentMemoryDatabaseTest {
         jdbc.update("insert into t_agent_conversation(id,user_id,conversation_id,title) values(?,?,?,?)",
                 id,seed.user,id,"测试会话");
         return id;
+    }
+
+    private static Map<String,Object> sku(int price) {
+        return Map.of("level","SKU","currency","CNY","items",List.of(Map.of("skuCode","H20-W",
+                "spuCode","H20","specs","白色","price",price,"status","在售","category","耳机音频")));
+    }
+
+    @Test
+    void preserveDisplayOrderAcrossTurnsAndBlockCrossSessionOrDeletedReads() {
+        Seed seed=seed(List.of(new Step("A","user","给朋友挑耳机，预算800元")));
+        String user=seed.user;
+        String session=conversation(seed);
+        var run=shopping.open(user,session,"r1",seed.lastUserMessage,false);
+        run.recall();
+        String white=ShoppingContext.text(run.observe("second",sku(649)));
+        String ref=white.split("\\n")[0].split("#")[1];
+        String first=ShoppingContext.text(run.observe("first",Map.of("currency","CNY","level","SPU",
+                "items",List.of(Map.of("spuCode","H10","minPrice",599,"maxPrice",699)))));
+        String firstId=first.split("\\n")[0].split("#")[1];
+        assertThatThrownBy(() -> run.present(ref+":H20-B")).isInstanceOf(ClientException.class);
+        run.present(firstId+":H10,"+ref+":H20-W");
+        assertThatThrownBy(() -> shopping.batch(user,session,1)).isInstanceOf(ClientException.class);
+        String answer=run.persist(true, () -> insert(user,session,"assistant","两款"));
+        assertThat(run.persist(true, () -> {throw new AssertionError("重复发布");})).isEqualTo(answer);
+        assertThat(shopping.batch(user,session,1).get(0).has("price")).isFalse();
+        assertThatThrownBy(() -> shopping.batch("other",session,1)).isInstanceOf(ClientException.class);
+        String next=insert(user,session,"user","之前是800吗？现在改成700元，第一批第二款白色先留着");
+        var second=shopping.open(user,session,"r2",next,false);
+        second.recall();
+        assertThat(second.criteria(Map.of())).containsEntry("maxPrice",new java.math.BigDecimal("700"));
+        assertThat(second.prompt()).contains("H20-W","赠礼");
+        assertThat(second.lookup(1,2,null,0)).contains("H20-W","649").doesNotContain("679");
+        assertThat(ShoppingContext.text(second.observe("now",sku(679)))).contains("679");
+        assertThat(second.lookup(1,2,null,0)).contains("649");
+        assertThatThrownBy(() -> second.present(ref+":H20-W")).isInstanceOf(ClientException.class);
+        assertThatThrownBy(() -> run.observe("late",sku(620))).isInstanceOf(ClientException.class);
+        var resumed=shopping.open(user,session,"r3",next,true);
+        assertThat(resumed.prompt()).contains("H20-W","700");
+        String pending=propose(user,next,"买耳机");
+        jdbc.update("update t_agent_conversation set deleted=1 where id=?",session);
+        assertThatThrownBy(() -> resumed.lookup(1,2,null,0)).isInstanceOf(ClientException.class);
+        assertThatThrownBy(() -> resumed.lookup(0,0,ref,0)).isInstanceOf(ClientException.class);
+        assertThatThrownBy(() -> ledger.decide(user,pending,new MemoryLedger.Decision("expired",true)))
+                .isInstanceOf(ClientException.class);
+    }
+
+    @Test
+    void onlyConsumedEvidenceIsReclaimableAndChangedTextDoesNotMatch() {
+        Seed seed=seed(List.of(new Step("A","user","看耳机")));
+        String session=conversation(seed);
+        var run=shopping.open(seed.user,session,"read",seed.lastUserMessage,false);
+        run.recall();
+        String text=ShoppingContext.text(run.observe("call",sku(649)));
+        var result=productResult(text);
+        assertThat(run.canTrim(result)).isFalse();
+        run.recordRead(List.of(Msg.builder().name("tool").role(MsgRole.TOOL).content(result).build()));
+        var later=shopping.open(seed.user,session,"later",insert(seed.user,session,"user","还有呢"),false);
+        assertThat(later.canTrim(result)).isTrue();
+        assertThat(later.canTrim(productResult(text+"changed"))).isFalse();
+    }
+
+    @Test
+    void knowledgeTrimmingRequiresSuccessfulReadAndPreservesTheReference() {
+        Seed seed = seed(List.of(new Step("A","user","问退货政策")));
+        String session = conversation(seed);
+        var run = shopping.open(seed.user,session,"archive",seed.lastUserMessage,false);
+        run.recall();
+        var messages = new ArrayList<Msg>();
+        for (int i=0;i<3;i++) {
+            String call = "kb-"+i;
+            messages.add(Msg.builder().role(MsgRole.ASSISTANT).name("assistant")
+                    .content(ToolUseBlock.builder().id(call).name("search_knowledge").input(Map.of()).build()).build());
+            var result = run.knowledge(call,"退货政策第"+i+"条"+"正文".repeat(100));
+            messages.add(Msg.builder().role(MsgRole.TOOL).name("tool").content(result).build());
+        }
+        messages.add(Msg.builder().role(MsgRole.USER).name("user").textContent("接着查").build());
+        var trimmer = new AgentContextTrimmer(memory);
+        assertThat(trimmer.trim(messages,true,run).changed()).isFalse();
+        run.recordRead(messages);
+        var result = trimmer.trim(messages,true,run);
+        assertThat(result.replacements()).hasSize(1);
+        var placeholder = messages.get(1).getContentBlocks(ToolResultBlock.class).get(0);
+        assertThat(placeholder.getMetadata().get("evicted")).isEqualTo(true);
+        assertThat(run.lookup(0,0,ShoppingContext.reference(placeholder),0)).contains("退货政策第0条");
+        assertThat(trimmer.trim(messages,true,run).changed()).isFalse();
+    }
+
+    @Test
+    void interruptedAndFailedRepliesCannotPublishBatches() {
+        Seed seed = seed(List.of(new Step("A","user","我自己挑耳机，预算700元")));
+        String session = conversation(seed);
+        var run = shopping.open(seed.user,session,"interrupted",seed.lastUserMessage,false);
+        run.recall();
+        String ref = ShoppingContext.reference(run.observe("q",sku(649)));
+        run.present(ref+":H20-W");
+        assertThatThrownBy(() -> run.persist(true, () -> {
+            insert(seed.user,session,"assistant","未提交");
+            throw new IllegalStateException("写入中断");
+        })).isInstanceOf(IllegalStateException.class);
+        assertThat(jdbc.queryForObject("select count(*) from t_agent_message where user_id=? and role='assistant'",
+                Integer.class,seed.user)).isZero();
+        run.persist(false, () -> insert(seed.user,session,"assistant","已停止"));
+        assertThat(shopping.view(seed.user,session).get("batchCount")).isEqualTo(0);
+        assertThatThrownBy(() -> shopping.batch(seed.user,session,1)).isInstanceOf(ClientException.class);
+    }
+
+    private ToolResultBlock productResult(String text) {
+        return ToolResultBlock.builder().id("call").name("search_product")
+                .state(ToolResultState.SUCCESS).output(TextBlock.builder().text(text).build()).build();
+    }
+
+    @Test
+    void compactTwiceReloadAndRejectStaleState() {
+        Seed seed = seed(List.of(new Step("A","user","耳机没声音，已经试过重新配对了")));
+        String session = conversation(seed);
+        var run = shopping.open(seed.user,session,"first",seed.lastUserMessage,false);
+        run.orderLines(List.of(Map.of("orderNo","A1","skuCode","H20-W"),Map.of("orderNo","A2","skuCode","H20-W")));
+        assertThat(run.prompt()).doesNotContain("orderRef");
+        run.orderLines(List.of(Map.of("orderNo","A2","skuCode","H20-W","phone","secret")));
+        assertThat(run.prompt()).contains("A2","H20-W","已尝试").doesNotContain("secret");
+        AgentMemoryProperties limits = new AgentMemoryProperties();
+        limits.setContextWindowChars(8000);
+        var summarizer = mock(AgentConversationSummarizer.class);
+        when(summarizer.summarize(anyList(),any(),any())).thenReturn("用户已尝试重新配对","待核对售后进度");
+        var compaction = new AgentContextCompactionMiddleware(new AgentContextTrimmer(limits),
+                new AgentContextCompactor(summarizer,limits),limits);
+        var store = context.getBean(PgAgentStateStore.class);
+        var runtime = RuntimeContext.builder().userId(seed.user).sessionId(session).build();
+        runtime.put(ShoppingContext.Run.class,run);
+        var state=AgentState.builder().userId(seed.user).sessionId(session).context(new ArrayList<Msg>()).build();
+        for (int i=1;i<=2;i++) {
+            state.contextMutable().add(Msg.builder().role(MsgRole.USER).name("user").textContent("之前").build());
+            state.contextMutable().add(Msg.builder().role(MsgRole.ASSISTANT).name("assistant")
+                    .textContent("背景".repeat(4200)).build());
+            state.contextMutable().add(Msg.builder().role(MsgRole.USER).name("user").textContent("继续".repeat(900)).build());
+            runtime.setAgentState(state);
+            compaction.onReasoning(null,runtime,new ReasoningInput(List.copyOf(state.contextMutable()),null,null),
+                    input -> Flux.empty()).blockLast();
+            assertThat(state.contextMutable().get(0).getName()).isEqualTo("__compaction_summary__");
+            store.save(seed.user,session,"main",state);
+            store.save(seed.user,session,"main",state);
+            state=store.get(seed.user,session,"main",AgentState.class).orElseThrow();
+            assertThat(jdbc.queryForObject("select count(*) from t_agent_context_compaction where user_id=?",
+                    Integer.class,seed.user)).isEqualTo(i);
+        }
+        AgentState stale=state;
+        assertThat(shopping.open(seed.user,session,"second",insert(seed.user,session,"user","接下来呢"),false).prompt())
+                .contains("A2","H20-W","已尝试");
+        assertThatThrownBy(() -> store.save(seed.user,session,"main",stale)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void sdkCarriesEvidenceThroughModelToolLoopWithoutPersistingPromptBlocks() {
+        Seed seed = seed(List.of(new Step("A","user","给朋友挑耳机，预算700元")));
+        String session = conversation(seed);
+        var run = shopping.open(seed.user, session, "sdk", seed.lastUserMessage, false);
+        var runtime = RuntimeContext.builder().userId(seed.user).sessionId(session).build();
+        runtime.put(ShoppingContext.Run.class, run);
+        var client = mock(McpClientWrapper.class);
+        when(client.getName()).thenReturn("test-mall");
+        when(client.callTool(anyString(), anyMap(), anyMap())).thenReturn(reactor.core.publisher.Mono.just(
+                McpSchema.CallToolResult.builder().addTextContent("白色耳机").structuredContent(sku(649))
+                        .isError(false).build()));
+        var definition = McpSchema.Tool.builder().name("search_product").description("商品查询")
+                .inputSchema(new McpSchema.JsonSchema("object", Map.of(), List.of(), null, null, null)).build();
+        var toolkit = new Toolkit();
+        toolkit.registerAgentTool(new McpToolProxy(new McpToolBinding("search_product", "查询", "商品查询",
+                Map.of("type","object","properties", Map.of()), true, false, new RemoteTool(definition,client))));
+        toolkit.registerAgentTool(new ConversationProductTool(true));
+        var model = mock(Model.class);
+        when(model.getModelName()).thenReturn("shopping-loop-test");
+        var count = new java.util.concurrent.atomic.AtomicInteger();
+        when(model.stream(anyList(),any(),any())).thenAnswer(invocation -> {
+            List<Msg> input = invocation.getArgument(0);
+            assertThat(input.stream().filter(m -> "__shopping_task__".equals(m.getName())).count()).isOne();
+            var results = input.stream().flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream()).toList();
+            int call = count.incrementAndGet();
+            if (call==1) return requestTool("search_product","search",Map.of());
+            if (call==2) {
+                assertThat(results).hasSize(1);
+                assertThat(ShoppingContext.text(results.get(0))).contains("649");
+                String evidence = ShoppingContext.reference(results.get(0));
+                assertThat(evidence).isNotBlank();
+                return requestTool("present_products","show",Map.of("references",evidence+":H20-W"));
+            }
+            assertThat(results).hasSize(2);
+            assertThat(ShoppingContext.text(results.get(1))).contains("待发布清单");
+            return Flux.just(ChatResponse.builder().finishReason("stop")
+                    .content(List.of(TextBlock.builder().text("白色款 649 元").build())).build());
+        });
+        var store = context.getBean(PgAgentStateStore.class);
+        var agent = ReActAgent.builder().name("customer-service").sysPrompt("商城导购").model(model)
+                .toolkit(toolkit).stateStore(store).middleware(new AgentUserMemoryMiddleware(repository))
+                .middleware(new AgentContextCompactionMiddleware(new AgentContextTrimmer(memory),
+                        new AgentContextCompactor(mock(AgentConversationSummarizer.class),memory),memory)).build();
+        var question = Msg.builder().role(MsgRole.USER).name("user").textContent("给朋友挑耳机，预算700元").build();
+        var reply = agent.call(List.of(question),runtime).block(java.time.Duration.ofSeconds(20));
+        assertThat(count.get()).isEqualTo(3);
+        var metrics = (com.fasterxml.jackson.databind.JsonNode) shopping.view(seed.user,session).get("lastModelInput");
+        assertThat(metrics.path("toolSchemaChars").asInt()).isPositive();
+        assertThat(metrics.path("model").asText()).isEqualTo("shopping-loop-test");
+        assertThat(reply).isNotNull();
+        run.persist(true, () -> insert(seed.user,session,"assistant",reply.getTextContent()));
+        assertThat(shopping.batch(seed.user,session,1).get(0).path("price").asInt()).isEqualTo(649);
+        assertThat(jdbc.queryForObject("""
+                select count(*) from t_agent_evidence_read r join t_agent_context_evidence e
+                on r.evidence_id=e.id where e.user_id=?
+                """,Integer.class,seed.user)).isOne();
+        agent.saveAgentState(seed.user,session);
+        assertThat(jdbc.queryForList("select payload::text from t_agent_state where user_id=?",String.class,seed.user))
+                .isNotEmpty().allSatisfy(s -> assertThat(s).doesNotContain("__shopping_task__", "__user_memory__"));
+    }
+
+    private Flux<ChatResponse> requestTool(String name, String id, Map<String,Object> args) throws Exception {
+        var call = ToolUseBlock.builder().id(id).name(name).input(args)
+                .content(Jackson2ObjectMapperBuilder.json().build().writeValueAsString(args)).build();
+        return Flux.just(ChatResponse.builder().finishReason("tool_calls").content(List.of(call)).build());
     }
 
     private static final String EMPTY = "{\"decisions\":[],\"explanation\":\"没有需要长期记住的内容\"}";
