@@ -124,7 +124,20 @@ class AgentTraceScenarioTest {
         // 工具体那层的 tracer 取自全局实例，先把全局位置腾出来再放自己的 SDK
         GlobalOpenTelemetry.resetForTest();
         exported = Collections.synchronizedList(new ArrayList<>());
+        clock = new MutableClock(Instant.now());
         tracerProvider = SdkTracerProvider.builder()
+                // 批次 span 和工具执行事实使用同一个时间源，等待确认期间才可精确断言零耗时。
+                .setClock(new io.opentelemetry.sdk.common.Clock() {
+                    @Override
+                    public long now() {
+                        return TimeUnit.MILLISECONDS.toNanos(clock.millis());
+                    }
+
+                    @Override
+                    public long nanoTime() {
+                        return now();
+                    }
+                })
                 .addSpanProcessor(new AgentIdentitySpanProcessor())
                 .addSpanProcessor(SimpleSpanProcessor.builder(new CollectingSpanExporter(exported)).build())
                 .build();
@@ -132,7 +145,6 @@ class AgentTraceScenarioTest {
         Tracer tracer = tracerProvider.get("test");
         tracing = new RagentOtelTracingMiddleware(tracer);
         batching = new AgentToolBatchMiddleware();
-        clock = new MutableClock(Instant.now());
         captureContent(true);
         newRun("t-9001");
     }

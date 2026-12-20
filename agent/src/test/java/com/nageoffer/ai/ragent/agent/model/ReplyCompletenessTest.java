@@ -85,7 +85,8 @@ class ReplyCompletenessTest {
         Throwable failure = catchThrowable(() -> agent.call("查订单",
                 RuntimeContext.builder().userId("u-1").sessionId("c-1").build()).block(Duration.ofSeconds(10)));
 
-        assertThat(tools.executed).as("实际执行的工具").containsExactlyElementsOf(executed);
+        // 并行只读调用可能先完成第二项。仍逐项核对工具名、参数、重复次数及总数。
+        assertThat(tools.executed).as("实际执行的工具").containsExactlyInAnyOrderElementsOf(executed);
         switch (outcome) {
             case ANSWERED -> assertThat(failure).isNull();
             case INCOMPLETE -> assertThat(ExceptionUtil.getCausedBy(failure, ModelException.class)).isNotNull();
