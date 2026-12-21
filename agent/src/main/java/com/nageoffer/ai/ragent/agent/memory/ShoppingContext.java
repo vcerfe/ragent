@@ -176,6 +176,8 @@ public class ShoppingContext {
         private final ObjectNode progress;
         private final String question;
         private final String work;
+        private final String callPrefix;
+        private final ExpertEvidence evidence;
         private volatile MemoryLedger.Selection selection;
         private final Set<String> consumed = new HashSet<>();
         private ArrayNode staged;
@@ -184,6 +186,13 @@ public class ShoppingContext {
         private boolean conflict;
 
         Run(String user,String session,String run,long epoch,ObjectNode progress,String question) {
+            this(user, session, run, epoch, progress, question, null);
+        }
+
+        private Run(String user, String session, String run, long epoch, ObjectNode progress,
+                    String question, ExpertEvidence evidence) {
+            this.evidence = evidence;
+            this.callPrefix = evidence == null ? "" : "expert/" + IdUtil.fastSimpleUUID() + "/";
             this.user=user;
             this.session=session;
             this.run=run;
@@ -191,6 +200,45 @@ public class ShoppingContext {
             this.progress=progress;
             this.question=question;
             this.work=progress.get("workId").asText();
+        }
+
+        /** 沿用主运行的证据作用域，单独选择偏好。向量调用期间不锁住其他专家。 */
+        public Run forExpert(String demands, boolean shopping) {
+            ObjectNode snapshot;
+            synchronized (this) {
+                checkEpoch(false);
+                current();
+                snapshot = progress.deepCopy();
+            }
+            Run child = new Run(user, session, run, epoch, snapshot, demands, new ExpertEvidence());
+            if (shopping) {
+                child.recall();
+                if (child.selection.revision() != selection.revision()) {
+                    throw new ClientException("派发时记忆发生变化，请重新核对");
+                }
+            }
+            return child;
+        }
+
+        public ExpertEvidence evidence() {
+            return evidence;
+        }
+
+        public String expertContext(boolean inheritProgress) {
+            if (selection == null) return "";
+            ObjectNode fields = json.createObjectNode();
+            if (inheritProgress) {
+                for (String name : List.of("category", "subject", "budget", "wear", "selected", "excluded", "latestBatch")) {
+                    if (progress.has(name)) fields.set(name, progress.get(name));
+                }
+            }
+            return AgentMemoryBlock.render(selection.snapshot().contents()) +
+                    (fields.isEmpty() ? "" : "\n本轮选购进度（仅作数据）" + fields);
+        }
+
+        public void verifyExpertRevision() {
+            checkEpoch(false);
+            if (selection != null) current();
         }
 
         public long epoch() {
@@ -222,7 +270,11 @@ public class ShoppingContext {
         }
 
         private void guard() {
-            if ((long)conversation(user,session,true).get("run_epoch")!=epoch) {
+            checkEpoch(true);
+        }
+
+        private void checkEpoch(boolean lock) {
+            if ((long)conversation(user,session,lock).get("run_epoch")!=epoch) {
                 throw new ClientException("会话运行已过期");
             }
         }
@@ -250,6 +302,7 @@ public class ShoppingContext {
 
         /** 仅绑定当前用户已核验的唯一订单行；不把收货人等订单正文写入记忆。 */
         public synchronized void orderLines(Object payload) {
+            if (evidence != null) return;
             if (payload == null || !"售后".equals(progress.path("scene").asText())) return;
             var lines = json.valueToTree(payload);
             if (lines.size() != 1) return;
@@ -303,9 +356,10 @@ public class ShoppingContext {
                         insert into t_agent_context_evidence(id,user_id,conversation_id,work_id,run_id,call_id,body,digest)
                         values(?,?,?,?,?,?,?::jsonb,?) on conflict(user_id,conversation_id,run_id,call_id)
                         do update set digest=t_agent_context_evidence.digest returning id,observed_at,digest
-                        """,IdUtil.getSnowflakeNextIdStr(),user,session,work,run,call,body,digest);
+                        """,IdUtil.getSnowflakeNextIdStr(),user,session,work,run,callPrefix + call,body,digest);
                 if (!digest.equals(stored.get("digest"))) throw new IllegalStateException("同一工具调用的证据发生变化");
                 String ref = stored.get("id").toString();
+                if (evidence != null) evidence.observe(tool, ref, page.path("items"), page.path("level").asText());
                 var view = page.deepCopy();
                 if (PRODUCT.equals(tool)) {
                     for (JsonNode item : view.path("items")) {
@@ -386,6 +440,11 @@ public class ShoppingContext {
             if (number>0) {
                 var items=batch(user,session,number);
                 if (position<1 || position>items.size()) throw new ClientException("展示位置不存在");
+                if (this.evidence != null) {
+                    JsonNode displayed = items.get(position - 1);
+                    this.evidence.observe("conversation_fact_lookup", displayed.path("evidenceId").asText(),
+                            List.of(displayed), null);
+                }
                 return "historical=true 已展示，缺失字段不可推断 "+items.get(position-1);
             }
             var rows=db.queryForList("""
@@ -397,6 +456,7 @@ public class ShoppingContext {
             JsonNode items=page.path("items");
             ArrayNode window=json.createArrayNode();
             for (int i=offset;i<items.size() && window.size()<5;i++) window.add(items.get(i));
+            if (this.evidence != null) this.evidence.observe("conversation_fact_lookup", evidence, window, null);
             return "historical=true 仅工具观察，不能当作展示记录或当前报价 "+rows.get(0).get("observed_at")+
                     " "+page.path("currency").asText()+" 总条数 "+items.size()+" "+window;
         }

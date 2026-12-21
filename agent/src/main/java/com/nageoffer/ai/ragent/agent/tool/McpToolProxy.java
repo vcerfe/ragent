@@ -194,6 +194,12 @@ public class McpToolProxy extends McpTool {
                             if (product) {
                                 return run.observe(param.getToolUseBlock().getId(), response.structuredContent());
                             }
+                            if (run.evidence() != null) {
+                                var lines = response.meta() == null ? null : response.meta().get("com.nageoffer.ragent/orderLines");
+                                run.evidence().trade(getName(), lines, response.content() == null ? List.of() : response.content().stream()
+                                        .filter(TextContent.class::isInstance).map(TextContent.class::cast)
+                                        .map(TextContent::text).toList());
+                            }
                             if (("query_order".equals(getName()) || "query_after_sale".equals(getName()))
                                     && response.meta() != null) {
                                 run.orderLines(response.meta().get("com.nageoffer.ragent/orderLines"));
