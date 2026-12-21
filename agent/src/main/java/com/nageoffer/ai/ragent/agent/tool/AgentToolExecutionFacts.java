@@ -20,6 +20,8 @@ package com.nageoffer.ai.ragent.agent.tool;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.ToolResultBlock;
 import lombok.extern.slf4j.Slf4j;
+import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 
 import java.time.Clock;
 import java.util.List;
@@ -72,6 +74,12 @@ public final class AgentToolExecutionFacts {
      */
     private final AtomicLong interruptedAt = new AtomicLong();
     private final AtomicLong cancelledAt = new AtomicLong();
+    private final Sinks.One<Void> stop = Sinks.one();
+
+    /** 已经停止的运行也能通知刚订阅的派发工具。 */
+    public Mono<Void> stopSignal() {
+        return stop.asMono();
+    }
 
     public AgentToolExecutionFacts(String runId, Clock clock) {
         this.runId = runId == null || runId.isBlank() ? "run" : runId;
@@ -212,14 +220,18 @@ public final class AgentToolExecutionFacts {
      * 优雅中断的时刻，抢到的那次返回 true
      */
     public boolean markInterrupted() {
-        return interruptedAt.compareAndSet(0L, clock.millis());
+        boolean first = interruptedAt.compareAndSet(0L, clock.millis());
+        if (first) stop.tryEmitEmpty();
+        return first;
     }
 
     /**
      * 强制断流的时刻，抢到的那次返回 true
      */
     public boolean markCancelled() {
-        return cancelledAt.compareAndSet(0L, clock.millis());
+        boolean first = cancelledAt.compareAndSet(0L, clock.millis());
+        if (first) stop.tryEmitEmpty();
+        return first;
     }
 
     public Long interruptedAt() {
