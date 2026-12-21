@@ -297,7 +297,8 @@ class ReActAgentProviderTest {
         var active = provider.getAgent();
 
         assertThat(active.agent().getSysPrompt()).isEqualTo("你是 Ragent");
-        assertThat(active.agent().getToolkit().getToolNames()).contains(SkillLoadTool.TOOL_NAME);
+        assertThat(active.agent().getToolkit().getToolNames()).contains(SkillLoadTool.TOOL_NAME, "task_dispatch");
+        assertThat(active.catalog().displayNameOf("task_dispatch")).isEqualTo("协调专家任务");
     }
 
     @Test

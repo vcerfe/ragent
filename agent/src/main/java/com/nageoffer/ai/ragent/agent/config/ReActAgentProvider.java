@@ -27,6 +27,7 @@ import com.nageoffer.ai.ragent.agent.state.PgAgentStateStore;
 import com.nageoffer.ai.ragent.agent.tool.AgentToolBatchMiddleware;
 import com.nageoffer.ai.ragent.agent.tool.AgentToolCatalog;
 import com.nageoffer.ai.ragent.agent.tool.AgentToolCatalog.ResolvedCatalog;
+import com.nageoffer.ai.ragent.agent.tool.TaskDispatchTool;
 import com.nageoffer.ai.ragent.agent.trace.AgentTraceEnrichmentMiddleware;
 import com.nageoffer.ai.ragent.rag.core.prompt.AgentPromptResolver;
 import com.nageoffer.ai.ragent.rag.core.prompt.AgentPromptSlot;
@@ -99,11 +100,14 @@ public class ReActAgentProvider {
     }
 
     private ReActAgent buildAgent(String persona, ResolvedCatalog catalog) {
+        var toolkit = toolCatalog.buildToolkit(catalog);
+        toolkit.registerAgentTool(new TaskDispatchTool(agentChatModel, agentProperties,
+                (allowed, masked) -> toolCatalog.expertToolkit(catalog, allowed, masked)));
         ReActAgent.Builder builder = ReActAgent.builder()
                 .name(AGENT_NAME)
                 .sysPrompt(persona)
                 .model(agentChatModel)
-                .toolkit(toolCatalog.buildToolkit(catalog))
+                .toolkit(toolkit)
                 .maxIters(agentProperties.getMaxIters())
                 .maxRetries(agentProperties.getMaxRetries())
                 // 强制停止可能留下无结果的工具调用：框架只补最后一条助手消息里的，更早的在 PgAgentStateStore 加载时补
