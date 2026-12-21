@@ -31,8 +31,10 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 class AgentSkillMaskingMiddlewareTest {
 
@@ -56,6 +58,13 @@ class AgentSkillMaskingMiddlewareTest {
         assertThat(passed).isSameAs(input);
         assertThat(context.<Set<String>>get(AgentSkillMaskingMiddleware.MASKED_TOOLS_ATTRIBUTE)).isEmpty();
         verifyNoInteractions(registry);
+    }
+
+    @Test
+    void shouldStopBeforeReasoningWhenSkillVisibilityIsUnknown() {
+        when(registry.listEnabled()).thenThrow(new IllegalStateException("技能目录不可用"));
+        assertThatThrownBy(() -> reason(context(), input())).isInstanceOf(IllegalStateException.class)
+                .hasMessage("技能目录不可用");
     }
 
     private ReasoningInput reason(RuntimeContext context, ReasoningInput input) {

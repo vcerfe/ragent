@@ -29,7 +29,6 @@ import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.middleware.ReasoningInput;
 import io.agentscope.core.model.ToolSchema;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
 
@@ -52,7 +51,6 @@ import java.util.stream.Collectors;
  * <p>
  * 技能常驻（agent.skill.resident）时手册开局就在人设里，不遮蔽任何工具
  */
-@Slf4j
 @Component
 @ConditionalOnAgentEngine
 @RequiredArgsConstructor
@@ -77,13 +75,7 @@ public class AgentSkillMaskingMiddleware implements MiddlewareBase {
     @Override
     public Flux<AgentEvent> onReasoning(Agent agent, RuntimeContext runtimeContext, ReasoningInput input,
                                         Function<ReasoningInput, Flux<AgentEvent>> next) {
-        Set<String> masked;
-        try {
-            masked = maskedTools(input.messages());
-        } catch (Exception e) {
-            log.warn("技能遮蔽计算异常, 本轮按全量工具推理", e);
-            return next.apply(input);
-        }
+        Set<String> masked = maskedTools(input.messages());
         if (runtimeContext != null) {
             runtimeContext.put(MASKED_TOOLS_ATTRIBUTE, masked);
         }
