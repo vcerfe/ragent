@@ -22,6 +22,7 @@ import com.nageoffer.ai.ragent.agent.memory.ExpertEvidence;
 import com.nageoffer.ai.ragent.agent.memory.ShoppingContext;
 import com.nageoffer.ai.ragent.agent.skill.AgentSkillMaskingMiddleware;
 import com.nageoffer.ai.ragent.agent.tool.ExpertPlan.Ready;
+import com.nageoffer.ai.ragent.agent.tool.ExpertPlan.Reason;
 import com.nageoffer.ai.ragent.agent.tool.ExpertPlan.Result;
 import com.nageoffer.ai.ragent.agent.trace.AgentToolBodyTracer;
 import com.nageoffer.ai.ragent.framework.cancellation.TaskCancellation;
@@ -45,6 +46,7 @@ import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -59,6 +61,16 @@ import java.util.stream.Collectors;
 @Slf4j
 public final class TaskDispatchTool implements AgentTool {
     public static final String NAME = "task_dispatch";
+    public static final String POLICY = """
+            ## 专家派发决策
+            主 Agent 单干优先。启动专家会增加模型调用、Token 和等待时间，收益不明确时自己调工具。
+            仅当以下至少一项成立时才用 task_dispatch，dispatchReasons 只填实际命中的理由。
+            - PARALLEL_SPEEDUP 并行加速。至少两个独立目标各需多轮探索，分头推进能缩短等待，如分品类筛选并核对商品。
+            - CONTEXT_ISOLATION 上下文隔离。大量候选、检索资料或淘汰记录会干扰主会话，主任务只需结论与证据。单项任务也适用。
+            - DEEP_REASONING 深度推理。单项任务预计至少 %d 轮，根据上轮结果改写检索、调整条件或交叉核实。
+            estimatedRounds 填单项任务预计工具交互轮数的最大值，不累加。一次决策发出一批工具并观察结果算一轮，纯文本总结不计。
+            单次商品检索、查单、历史报价回查、一次并行调工具即可完成的查询，以及无其他收益的一两轮核对都自己做。
+            专家只读。下单、取消等写操作由主 Agent 按原审批流程办理，禁止派发。""".formatted(ExpertPlan.DEEP_ROUNDS);
     private static final Set<String> SEARCH = Set.of("search_product", KnowledgeSearchTool.TOOL_NAME,
             ConversationProductTool.LOOKUP);
     private static final Set<String> TRADE = Set.of("query_order", "query_after_sale", "query_logistics",
@@ -105,7 +117,8 @@ public final class TaskDispatchTool implements AgentTool {
 
     @Override
     public String getDescription() {
-        return "简单查询直接调工具。独立探索或多步核对可一次派发。如有 load_skill 先加载必要手册。"
+        return "优先自行执行。仅为独立多轮探索的并行加速、大量中间资料的上下文隔离，或单项预计至少 "
+                + ExpertPlan.DEEP_ROUNDS + " 轮且需根据结果继续探索的任务派发只读专家。单轮并行直接调工具。如有 load_skill 先加载必要手册。"
                 + "每项 key 唯一，demands 自包含且只写必要条件，不含授权、个人资料。独立任务并行，"
                 + "dependsOn 只引用前面任务的 key。仅 completed 可参考，其他状态须重新取证。"
                 + "展示商品时把 sources 中本轮 search_product 的 references 按答复顺序用英文逗号拼接传给 present_products。"
@@ -121,9 +134,13 @@ public final class TaskDispatchTool implements AgentTool {
                         "role", Map.of("type", "string", "enum", List.copyOf(roles.keySet())),
                         "dependsOn", Map.of("type", "array", "items", text)),
                 "required", List.of("key", "role", "demands"), "additionalProperties", false);
-        return Map.of("type", "object", "properties", Map.of("tasks", Map.of("type", "array",
-                        "items", task, "minItems", 1, "maxItems", ExpertPlan.MAX_TASKS)),
-                "required", List.of("tasks"), "additionalProperties", false);
+        var reasons = Map.of("type", "array", "minItems", 1, "uniqueItems", true,
+                "items", Map.of("type", "string", "enum", Arrays.stream(Reason.values()).map(Enum::name).toList()));
+        var rounds = Map.of("type", "integer", "minimum", 1,
+                "description", "单项任务预计工具交互轮数的最大值。同批并行调用算一轮，纯文本总结不计。");
+        return Map.of("type", "object", "properties", Map.of("dispatchReasons", reasons, "estimatedRounds", rounds,
+                        "tasks", Map.of("type", "array", "items", task, "minItems", 1, "maxItems", ExpertPlan.MAX_TASKS)),
+                "required", ExpertPlan.PARAMETERS, "additionalProperties", false);
     }
 
     @Override

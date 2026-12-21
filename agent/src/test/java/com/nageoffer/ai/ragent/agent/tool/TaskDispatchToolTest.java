@@ -132,7 +132,14 @@ class TaskDispatchToolTest {
     }
 
     private ToolCallParam request(RuntimeContext context, List<?> tasks) {
-        Map<String, Object> input = Map.of("tasks", tasks);
+        return request(context, plan(tasks, 1, "CONTEXT_ISOLATION"));
+    }
+
+    private Map<String, Object> plan(List<?> tasks, Number rounds, String... reasons) {
+        return Map.of("tasks", tasks, "estimatedRounds", rounds, "dispatchReasons", List.of(reasons));
+    }
+
+    private ToolCallParam request(RuntimeContext context, Map<String, Object> input) {
         return ToolCallParam.builder().runtimeContext(context).input(input)
                 .toolUseBlock(ToolUseBlock.builder().id("d").name("task_dispatch").input(input).build()).build();
     }
@@ -152,6 +159,40 @@ class TaskDispatchToolTest {
         props.setExperts(Map.of("writer", new AgentProperties.Expert("越权", List.of("cancel_order"), true)));
         assertThatThrownBy(() -> new TaskDispatchTool(model, props, (a, b) -> null))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void requiresDeclaredBenefitsAndChecksThemBeforeCreatingExperts() {
+        var tool = dispatch(snapshot());
+        assertThat(tool.getDescription()).contains("优先自行执行", "至少 3 轮", "单轮并行直接调工具");
+        assertThat(tool.getParameters().get("required")).isEqualTo(List.of("dispatchReasons", "estimatedRounds", "tasks"));
+        assertThat(JsonUtils.getJsonCodec().toJson(tool.getParameters()))
+                .contains("PARALLEL_SPEEDUP", "CONTEXT_ISOLATION", "DEEP_REASONING");
+        var one = List.of(task("a"));
+        var two = List.of(task("a"), task("b"));
+        for (Map<String, Object> input : List.of(Map.<String, Object>of("tasks", one),
+                plan(one, 1), plan(one, 2, "UNKNOWN"), plan(one, 3, "DEEP_REASONING", "DEEP_REASONING"),
+                plan(one, 0, "CONTEXT_ISOLATION"), plan(one, 3.5, "DEEP_REASONING"),
+                plan(one, 2, "DEEP_REASONING"), plan(two, 2, "DEEP_REASONING", "CONTEXT_ISOLATION"),
+                plan(one, 3, "PARALLEL_SPEEDUP"), plan(two, 1, "PARALLEL_SPEEDUP"),
+                plan(List.of(task("a"), task("b", "a"), task("c", "b")), 3, "PARALLEL_SPEEDUP"))) {
+            assertThat(tool.callAsync(request(runtime(), input)).block(WAIT).getState())
+                    .as("拒绝 %s", input).isEqualTo(ToolResultState.ERROR);
+        }
+        verify(run, never()).forExpert(anyString(), eq(false));
+        verify(model, never()).stream(anyList(), any(), any());
+    }
+
+    @Test
+    void acceptsEachBenefitIndependentlyAndAllowsParallelBranchesAfterOneRoot() {
+        var roles = Set.of("trade_agent");
+        var one = List.of(task("a"));
+        assertThat(ExpertPlan.parse(plan(one, 1, "CONTEXT_ISOLATION"), roles).estimatedRounds()).isOne();
+        assertThat(ExpertPlan.parse(plan(one, 3, "DEEP_REASONING"), roles).estimatedRounds()).isEqualTo(3);
+        var branch = List.of(task("a"), task("b", "a"), task("c", "a"));
+        assertThat(ExpertPlan.parse(plan(branch, 2, "PARALLEL_SPEEDUP"), roles).tasks()).hasSize(3);
+        assertThat(ExpertPlan.parse(plan(branch, 3, "DEEP_REASONING", "PARALLEL_SPEEDUP"), roles)
+                .dispatchReasons()).hasSize(2);
     }
 
     @Test
@@ -175,8 +216,8 @@ class TaskDispatchToolTest {
 
     @Test
     void sharedDependenciesRunOnceAndDoNotOccupyAWorkerWhileWaiting() throws Exception {
-        var plan = ExpertPlan.parse(Map.of("tasks", List.of(task("a"), task("b", "a"), task("c", "a"),
-                task("d", "b", "c"), task("e"), task("f"))), Set.of("trade_agent"));
+        var plan = ExpertPlan.parse(plan(List.of(task("a"), task("b", "a"), task("c", "a"),
+                task("d", "b", "c"), task("e"), task("f")), 2, "PARALLEL_SPEEDUP"), Set.of("trade_agent"));
         var started = new ArrayList<String>();
         Sinks.One<Void> gate = Sinks.one();
         var work = plan.execute(ready -> {
@@ -193,8 +234,8 @@ class TaskDispatchToolTest {
 
     @Test
     void onlyThreeIndependentNodesStartBeforeCapacityIsReleased() throws Exception {
-        var plan = ExpertPlan.parse(Map.of("tasks", List.of(task("a"), task("b"), task("c"),
-                task("d"), task("e"), task("f"))), Set.of("trade_agent"));
+        var plan = ExpertPlan.parse(plan(List.of(task("a"), task("b"), task("c"),
+                task("d"), task("e"), task("f")), 2, "PARALLEL_SPEEDUP"), Set.of("trade_agent"));
         var started = new ArrayList<String>();
         Sinks.One<Void> gate = Sinks.one();
         var work = plan.execute(ready -> {
@@ -301,7 +342,7 @@ class TaskDispatchToolTest {
                 return input.size() == 2 ? call("query_order", ARGS) : answer("订单 " + ORDER + " 待支付");
             }
             return switch (mainTurns.incrementAndGet()) {
-                case 1 -> call("task_dispatch", Map.of("tasks", List.of(task("a"))));
+                case 1 -> call("task_dispatch", plan(List.of(task("a")), 1, "CONTEXT_ISOLATION"));
                 case 2 -> call("cancel_order", ARGS);
                 default -> answer("已处理确认");
             };

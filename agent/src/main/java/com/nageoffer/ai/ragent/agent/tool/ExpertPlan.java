@@ -23,6 +23,7 @@ import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -31,10 +32,16 @@ import java.util.Set;
 import java.util.function.Function;
 
 /** 只允许依赖先声明的节点。每个执行器只订阅一次，结果可供多个后继读取。 */
-record ExpertPlan(List<Task> tasks) {
+record ExpertPlan(List<Task> tasks, Set<Reason> dispatchReasons, int estimatedRounds) {
     static final int MAX_TASKS = 6;
+    static final int DEEP_ROUNDS = 3;
+    static final List<String> PARAMETERS = List.of("dispatchReasons", "estimatedRounds", "tasks");
     private static final int PARALLELISM = 3;
     private static final Set<String> FIELDS = Set.of("key", "role", "demands", "dependsOn");
+
+    enum Reason {
+        PARALLEL_SPEEDUP, CONTEXT_ISOLATION, DEEP_REASONING
+    }
 
     record Task(String key, String role, String demands, List<String> dependsOn) {
     }
@@ -54,8 +61,10 @@ record ExpertPlan(List<Task> tasks) {
     }
 
     static ExpertPlan parse(Map<String, Object> parameters, Set<String> roles) {
-        if (parameters == null || !parameters.keySet().equals(Set.of("tasks"))
-                || !(parameters.get("tasks") instanceof List<?> rows)
+        if (parameters == null || !parameters.keySet().equals(Set.copyOf(PARAMETERS))) {
+            throw new IllegalArgumentException("派发必须且只能提交 dispatchReasons、estimatedRounds、tasks，无明确收益请直接调工具");
+        }
+        if (!(parameters.get("tasks") instanceof List<?> rows)
                 || rows.isEmpty() || rows.size() > MAX_TASKS) {
             throw new IllegalArgumentException("tasks 需要 1 至 " + MAX_TASKS + " 项任务");
         }
@@ -83,7 +92,40 @@ record ExpertPlan(List<Task> tasks) {
             if (!seen.add(key)) throw new IllegalArgumentException("任务 key 不能重复");
             tasks.add(new Task(key, role, required(fields, "demands"), List.copyOf(deps)));
         }
-        return new ExpertPlan(List.copyOf(tasks));
+        if (!(parameters.get("dispatchReasons") instanceof List<?> reasons) || reasons.isEmpty()) {
+            throw new IllegalArgumentException("dispatchReasons 至少需要一项派发理由，无明确收益请直接调工具");
+        }
+        var selected = EnumSet.noneOf(Reason.class);
+        for (Object value : reasons) {
+            if (!(value instanceof String name)) throw new IllegalArgumentException("派发理由必须为枚举名称");
+            Reason reason;
+            try {
+                reason = Reason.valueOf(name);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("dispatchReasons 包含未知的派发理由");
+            }
+            if (!selected.add(reason)) throw new IllegalArgumentException("dispatchReasons 不得重复");
+        }
+        if (!(parameters.get("estimatedRounds") instanceof Number number)
+                || number.intValue() < 1 || number.doubleValue() != number.intValue()) {
+            throw new IllegalArgumentException("estimatedRounds 必须为正整数，取单项任务预计工具交互轮数的最大值");
+        }
+        int rounds = number.intValue();
+        if (selected.contains(Reason.DEEP_REASONING) && rounds < DEEP_ROUNDS) {
+            throw new IllegalArgumentException("DEEP_REASONING 要求单项任务预计至少 " + DEEP_ROUNDS + " 轮");
+        }
+        if (selected.contains(Reason.PARALLEL_SPEEDUP) && (rounds < 2 || !canOverlap(tasks))) {
+            throw new IllegalArgumentException("PARALLEL_SPEEDUP 需要可并行的独立探索任务，单轮并行请直接调工具");
+        }
+        return new ExpertPlan(List.copyOf(tasks), Set.copyOf(selected), rounds);
+    }
+
+    // 声明顺序已是拓扑序。相邻节点间没有中间节点，缺少直接依赖就代表两者可并行。
+    private static boolean canOverlap(List<Task> tasks) {
+        for (int i = 1; i < tasks.size(); i++) {
+            if (!tasks.get(i).dependsOn().contains(tasks.get(i - 1).key())) return true;
+        }
+        return false;
     }
 
     private static String required(Map<?, ?> fields, String name) {

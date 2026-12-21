@@ -807,14 +807,6 @@ class AgentMemoryDatabaseTest {
             String prompt = messages.get(0).getTextContent();
             String text = messages.stream().map(Msg::getTextContent).collect(java.util.stream.Collectors.joining());
             if (prompt.startsWith("你是 search_agent")) {
-                if (text.contains("按批次回查")) {
-                    if (results.isEmpty()) return requestTool("conversation_fact_lookup", "lookup",
-                            Map.of("batch", 1, "position", 2));
-                    String result = ShoppingContext.text(results.get(0));
-                    var displayed = mapper.readTree(result.substring(result.indexOf('{')));
-                    return answer(displayed.path("skuCode").asText() + " 当时 "
-                            + displayed.path("price").asInt() + " 元");
-                }
                 inputs.putIfAbsent("search", text);
                 if (results.isEmpty()) return requestTool("search_product", "call-1", Map.of());
                 return answer("H20-W 649元，H10-B 599元");
@@ -830,12 +822,15 @@ class AgentMemoryDatabaseTest {
             }
             if (text.contains(followUp)) {
                 var recheck = results.stream().filter(r -> "recheck".equals(r.getId())).findFirst();
-                if (recheck.isEmpty()) return requestTool("task_dispatch", "recheck", Map.of("tasks", List.of(
-                        Map.of("key", "past", "role", "search_agent", "demands", "按批次回查第一批第二款原价"))));
+                if (recheck.isEmpty()) return requestTool("conversation_fact_lookup", "recheck",
+                        Map.of("batch", 1, "position", 2));
                 historyResult.set(ShoppingContext.text(recheck.get()));
-                return answer(mapper.readTree(historyResult.get()).path("tasks").path(0).path("summary").asText());
+                String result = historyResult.get();
+                var displayed = mapper.readTree(result.substring(result.indexOf('{')));
+                return answer(displayed.path("skuCode").asText() + " 当时 " + displayed.path("price").asInt() + " 元");
             }
-            if (results.isEmpty()) return requestTool("task_dispatch", "dispatch", Map.of("tasks", List.of(
+            if (results.isEmpty()) return requestTool("task_dispatch", "dispatch", Map.of(
+                    "dispatchReasons", List.of("PARALLEL_SPEEDUP"), "estimatedRounds", 2, "tasks", List.of(
                     Map.of("key", "goods", "role", "search_agent", "demands", "选通勤耳机"),
                     Map.of("key", "order", "role", "trade_agent", "demands", "查订单 A1"),
                     Map.of("key", "compare", "role", "compare_agent", "demands", "比较两款", "dependsOn", List.of("goods")))));
@@ -882,12 +877,15 @@ class AgentMemoryDatabaseTest {
             var reply = agent.call(List.of(new io.agentscope.core.message.UserMessage(followUp)), resumed)
                     .block(Duration.ofSeconds(20));
             assertThat(reply.getTextContent()).as("回查回执 %s", historyResult.get()).isEqualTo("H20-W 当时 649 元");
-            var source = mapper.readTree(historyResult.get()).path("tasks").path(0).path("sources").path(0);
-            assertThat(source.path("tool").asText()).isEqualTo("conversation_fact_lookup");
-            assertThat(source.path("references").size()).isZero();
+            assertThat(historyResult.get()).startsWith("historical=true").contains("H20-W");
             assertThat(arrivals.get()).as("回查不得调用实时商品接口").isEqualTo(2);
         }
         var history = next.forExpert("回查第一批第二款", true);
+        assertThat(history.lookup(1, 2, null, 0)).contains("H20-W");
+        assertThat(history.evidence().sources()).singleElement().satisfies(source -> {
+            assertThat(source.tool()).isEqualTo("conversation_fact_lookup");
+            assertThat(source.references()).isEmpty();
+        });
         var gift = shopping.open(seed.user, session, "gift", insert(seed.user, session, "user", "给朋友挑耳机"), false);
         gift.recall();
         var child = gift.forExpert("买耳机", true);
