@@ -61,7 +61,7 @@ public class AgentToolCatalog {
      */
     private static final Set<String> RESERVED_TOOL_NAMES = Set.of(
             KnowledgeSearchTool.TOOL_NAME, MemoryFlushTool.TOOL_NAME, SkillLoadTool.TOOL_NAME,
-            ConversationProductTool.PRESENT, ConversationProductTool.LOOKUP);
+            ConversationProductTool.PRESENT, ConversationProductTool.LOOKUP, TaskDispatchTool.NAME);
 
     private final KnowledgeSearchFacade knowledgeSearchFacade;
     private final IntentNodeRegistry intentNodeRegistry;
@@ -107,6 +107,22 @@ public class AgentToolCatalog {
         catalog.unavailableToolIds.forEach(toolId ->
                 log.warn("意图树配置的 MCP 工具未挂载: 服务端未发现或与内置工具重名, toolId: {}", toolId));
         return toolkit;
+    }
+
+    /** 仅从主会话本轮的目录和已解锁范围派生。写工具和审批工具不注册到临时 Agent。 */
+    public Toolkit expertToolkit(ResolvedCatalog catalog, Set<String> allowed, Set<?> masked) {
+        Toolkit tools = new Toolkit();
+        if (allowed.contains(KnowledgeSearchTool.TOOL_NAME) && !masked.contains(KnowledgeSearchTool.TOOL_NAME)) {
+            tools.registerAgentTool(new KnowledgeSearchTool(catalog.knowledgeToolDescription, knowledgeSearchFacade));
+        }
+        if (allowed.contains(ConversationProductTool.LOOKUP) && !masked.contains(ConversationProductTool.LOOKUP)) {
+            tools.registerAgentTool(new ConversationProductTool(false));
+        }
+        catalog.bindings.stream()
+                .filter(binding -> binding.readOnly() && !binding.needsConfirm())
+                .filter(binding -> allowed.contains(binding.toolId()) && !masked.contains(binding.toolId()))
+                .forEach(binding -> tools.registerAgentTool(new McpToolProxy(binding)));
+        return tools;
     }
 
     /**
@@ -236,6 +252,7 @@ public class AgentToolCatalog {
             names.put(KnowledgeSearchTool.TOOL_NAME, KnowledgeSearchTool.DISPLAY_NAME);
             names.put(ConversationProductTool.PRESENT, "整理展示商品");
             names.put(ConversationProductTool.LOOKUP, "回查历史商品");
+            names.put(TaskDispatchTool.NAME, "协调专家任务");
             if (memoryToolDescription != null) {
                 names.put(MemoryFlushTool.TOOL_NAME, MemoryFlushTool.DISPLAY_NAME);
             }

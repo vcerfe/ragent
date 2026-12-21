@@ -26,6 +26,10 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.validation.annotation.Validated;
 
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+
 /**
  * Agent 执行架构顶级配置（agent: 段，与 rag / ai 平级）
  * 单模型无 fallback：chat.provider 引用 ai.providers 解析 url / api-key / endpoints.chat
@@ -37,6 +41,16 @@ import org.springframework.validation.annotation.Validated;
 public class AgentProperties {
 
     private Chat chat = new Chat();
+
+    private Map<String, Expert> experts = Map.of();
+
+    /** 单个专家从开始执行到回传证据的时间，等待依赖不计入。 */
+    @NotNull
+    private Duration expertTimeout = Duration.ofSeconds(180);
+
+    /** 由部署配置声明的只读选购角色，不接受模型指定的权限或系统提示。 */
+    public record Expert(String instructions, List<String> tools, boolean inheritProgress) {
+    }
 
     /**
      * ReAct 循环上限，超出后由框架熔断收尾
