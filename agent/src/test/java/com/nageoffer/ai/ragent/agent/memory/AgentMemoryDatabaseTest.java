@@ -22,6 +22,23 @@ import com.baomidou.mybatisplus.core.config.GlobalConfig;
 import com.baomidou.mybatisplus.core.toolkit.GlobalConfigUtils;
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import com.baomidou.mybatisplus.spring.MybatisSqlSessionFactoryBean;
+import com.nageoffer.ai.ragent.agent.skill.AgentSkillMaskingMiddleware;
+import com.nageoffer.ai.ragent.agent.skill.AgentSkillProperties;
+import com.nageoffer.ai.ragent.agent.tool.AgentMcpClients;
+import com.nageoffer.ai.ragent.agent.tool.AgentMcpMeta;
+import com.nageoffer.ai.ragent.agent.tool.AgentToolCatalog;
+import com.nageoffer.ai.ragent.agent.tool.TaskDispatchTool;
+import com.nageoffer.ai.ragent.rag.core.intent.IntentNodeRegistry;
+import com.nageoffer.ai.ragent.rag.core.skill.AgentSkillRegistry;
+import com.nageoffer.ai.ragent.rag.service.KnowledgeSearchFacade;
+import org.springframework.boot.context.properties.bind.Binder;
+import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
+
+import java.time.Duration;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import com.nageoffer.ai.ragent.agent.controller.AgentMemoryController;
 import com.nageoffer.ai.ragent.framework.context.LoginUser;
 import com.nageoffer.ai.ragent.framework.context.UserContext;
@@ -727,6 +744,169 @@ class AgentMemoryDatabaseTest {
         agent.saveAgentState(seed.user,session);
         assertThat(jdbc.queryForList("select payload::text from t_agent_state where user_id=?",String.class,seed.user))
                 .isNotEmpty().allSatisfy(s -> assertThat(s).doesNotContain("__shopping_task__", "__user_memory__"));
+    }
+
+    @Test
+    void parallelExpertsShareOnlyVerifiedEvidenceAndMainControlsDisplayOrder() throws Exception {
+        Seed seed = seed(List.of(new Step("A", "user", "我不接受入耳式耳机")));
+        String session = conversation(seed);
+        ledger.decide(seed.user, propose(seed.user, seed.lastUserMessage, "不接受入耳式耳机"),
+                new MemoryLedger.Decision("approve", true));
+        String question = "我自己用，帮我挑耳机，预算700元，查订单号 A1";
+        var run = shopping.open(seed.user, session, "team", insert(seed.user, session, "user", question), false);
+        var runtime = RuntimeContext.builder().userId(seed.user).sessionId(session)
+                .put(ShoppingContext.Run.class, run).build();
+        var client = mock(McpClientWrapper.class);
+        when(client.getName()).thenReturn("test-mall");
+        var seenMeta = new ConcurrentHashMap<String, Map<String, Object>>();
+        var criteria = new AtomicReference<Map<String, Object>>();
+        var arrivals = new AtomicInteger();
+        Sinks.One<Void> bothStarted = Sinks.one();
+        when(client.callTool(anyString(), anyMap(), anyMap())).thenAnswer(invocation -> {
+            String name = invocation.getArgument(0);
+            seenMeta.put(name, invocation.getArgument(2));
+            boolean search = name.equals("search_product");
+            if (search) criteria.set(invocation.getArgument(1));
+            var reply = search
+                    ? McpSchema.CallToolResult.builder().addTextContent("商品")
+                    .structuredContent(Map.of("level", "SKU", "currency", "CNY", "items", List.of(
+                            Map.of("skuCode", "H20-W", "spuCode", "H20", "price", 649, "status", "在售",
+                                    "category", "耳机音频", "spuSpecs", "{\"佩戴方式\":\"开放式\"}", "details", "内部候选原文"),
+                            Map.of("skuCode", "H10-B", "spuCode", "H10", "price", 599, "status", "在售",
+                                    "category", "耳机音频", "spuSpecs", "{\"佩戴方式\":\"头戴式\"}")))).isError(false).build()
+                    : McpSchema.CallToolResult.builder().addTextContent("订单 A1 待发货，内部收货信息")
+                    .meta(Map.of("com.nageoffer.ragent/orderLines", List.of(Map.of("orderNo", "A1", "skuCode", "K9"))))
+                    .isError(false).build();
+            // 两个 MCP 订阅都已开始才能发回任一结果，串行执行将超时。
+            return Mono.defer(() -> {
+                if (arrivals.incrementAndGet() == 2) bothStarted.tryEmitEmpty();
+                return bothStarted.asMono().timeout(Duration.ofSeconds(8)).thenReturn(reply);
+            });
+        });
+        var registry = mock(AgentSkillRegistry.class);
+        var skillProperties = new AgentSkillProperties();
+        var catalog = new AgentToolCatalog(mock(KnowledgeSearchFacade.class), mock(IntentNodeRegistry.class),
+                mock(AgentMcpClients.class), memory, mock(AgentMemoryFlusher.class), registry, skillProperties);
+        var snapshot = new AgentToolCatalog.ResolvedCatalog("知识", null,
+                List.of(readBinding(client, "search_product"), readBinding(client, "query_order")), List.of(), List.of());
+        var tools = catalog.buildToolkit(snapshot);
+        var model = mock(Model.class);
+        when(model.getModelName()).thenReturn("expert-loop-test");
+        AgentProperties properties = Binder.get(context.getEnvironment()).bind("agent", AgentProperties.class).get();
+        assertThat(properties.getExperts()).containsKey("compare_agent");
+        tools.registerAgentTool(new TaskDispatchTool(model, properties,
+                (allowed, masked) -> catalog.expertToolkit(snapshot, allowed, masked)));
+        var inputs = new ConcurrentHashMap<String, String>();
+        var reports = new AtomicReference<String>();
+        String followUp = "第一批第二款当时多少钱";
+        var historyResult = new AtomicReference<String>();
+        var mapper = Jackson2ObjectMapperBuilder.json().build();
+        when(model.stream(anyList(), any(), any())).thenAnswer(invocation -> {
+            List<Msg> messages = invocation.getArgument(0);
+            var results = messages.stream().flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream()).toList();
+            String prompt = messages.get(0).getTextContent();
+            String text = messages.stream().map(Msg::getTextContent).collect(java.util.stream.Collectors.joining());
+            if (prompt.startsWith("你是 search_agent")) {
+                if (text.contains("按批次回查")) {
+                    if (results.isEmpty()) return requestTool("conversation_fact_lookup", "lookup",
+                            Map.of("batch", 1, "position", 2));
+                    String result = ShoppingContext.text(results.get(0));
+                    var displayed = mapper.readTree(result.substring(result.indexOf('{')));
+                    return answer(displayed.path("skuCode").asText() + " 当时 "
+                            + displayed.path("price").asInt() + " 元");
+                }
+                inputs.putIfAbsent("search", text);
+                if (results.isEmpty()) return requestTool("search_product", "call-1", Map.of());
+                return answer("H20-W 649元，H10-B 599元");
+            }
+            if (prompt.startsWith("你是 trade_agent")) {
+                inputs.putIfAbsent("trade", text);
+                if (results.isEmpty()) return requestTool("query_order", "call-1", Map.of("orderNo", "A1"));
+                return answer("A1 待发货");
+            }
+            if (prompt.startsWith("你是 compare_agent")) {
+                inputs.put("compare", text);
+                return answer("H10-B 更便宜");
+            }
+            if (text.contains(followUp)) {
+                var recheck = results.stream().filter(r -> "recheck".equals(r.getId())).findFirst();
+                if (recheck.isEmpty()) return requestTool("task_dispatch", "recheck", Map.of("tasks", List.of(
+                        Map.of("key", "past", "role", "search_agent", "demands", "按批次回查第一批第二款原价"))));
+                historyResult.set(ShoppingContext.text(recheck.get()));
+                return answer(mapper.readTree(historyResult.get()).path("tasks").path(0).path("summary").asText());
+            }
+            if (results.isEmpty()) return requestTool("task_dispatch", "dispatch", Map.of("tasks", List.of(
+                    Map.of("key", "goods", "role", "search_agent", "demands", "选通勤耳机"),
+                    Map.of("key", "order", "role", "trade_agent", "demands", "查订单 A1"),
+                    Map.of("key", "compare", "role", "compare_agent", "demands", "比较两款", "dependsOn", List.of("goods")))));
+            if (results.size() == 1) {
+                reports.set(ShoppingContext.text(results.get(0)));
+                var tasks = mapper.readTree(reports.get()).path("tasks");
+                var refs = tasks.path(0).path("sources").path(0).path("references");
+                return requestTool("present_products", "show",
+                        Map.of("references", refs.path(1).asText() + "," + refs.path(0).asText()));
+            }
+            return answer("黑色 599 元，白色 649 元。订单待发货。");
+        });
+        try (var agent = ReActAgent.builder().name("customer-service").sysPrompt("商城导购").model(model)
+                .toolkit(tools).stateStore(context.getBean(PgAgentStateStore.class))
+                .middleware(new AgentUserMemoryMiddleware(repository))
+                .middleware(new AgentSkillMaskingMiddleware(registry, skillProperties)).build()) {
+            var reply = agent.call(List.of(new io.agentscope.core.message.UserMessage(question)), runtime)
+                    .block(Duration.ofSeconds(25));
+            assertThat(arrivals.get()).as("派发回执 %s", reports.get()).isEqualTo(2);
+            assertThat(seenMeta.values()).allSatisfy(meta -> assertThat(meta)
+                    .containsEntry(AgentMcpMeta.USER_ID_KEY, seed.user));
+            assertThat(seenMeta.get("search_product")).containsEntry("com.nageoffer.ragent/excludeInEar", true);
+            assertThat(seenMeta.get("query_order")).doesNotContainKey("com.nageoffer.ragent/excludeInEar");
+            assertThat(criteria.get()).containsEntry("maxPrice", new java.math.BigDecimal("700"));
+            assertThat(inputs.get("search")).contains("入耳式", "700").doesNotContain("A1");
+            assertThat(inputs.get("trade")).doesNotContain("入耳式", "700", "选通勤耳机");
+            assertThat(inputs.get("compare")).contains("H20-W", "H10-B").doesNotContain("A1", "内部候选原文");
+            assertThat(reports.get()).containsSubsequence("goods", "order", "compare")
+                    .contains("H10-B 更便宜", "A1 待发货").doesNotContain("内部");
+            var tasks = mapper.readTree(reports.get()).path("tasks");
+            assertThat(tasks.findValuesAsText("status")).containsExactly("completed", "completed", "completed");
+            run.persist(true, () -> insert(seed.user, session, "assistant", reply.getTextContent()));
+            agent.saveAgentState(seed.user, session);
+        }
+        assertThat(jdbc.queryForList("select payload::text from t_agent_state where user_id=?", String.class, seed.user))
+                .isNotEmpty().allSatisfy(s -> assertThat(s).doesNotContain("内部收货信息", "内部候选原文", "你是 trade_agent"));
+        var next = shopping.open(seed.user, session, "next", insert(seed.user, session, "user", followUp), false);
+        var resumed = RuntimeContext.builder().userId(seed.user).sessionId(session)
+                .put(ShoppingContext.Run.class, next).build();
+        try (var agent = ReActAgent.builder().name("customer-service").sysPrompt("商城导购").model(model)
+                .toolkit(tools).stateStore(context.getBean(PgAgentStateStore.class))
+                .middleware(new AgentUserMemoryMiddleware(repository))
+                .middleware(new AgentSkillMaskingMiddleware(registry, skillProperties)).build()) {
+            var reply = agent.call(List.of(new io.agentscope.core.message.UserMessage(followUp)), resumed)
+                    .block(Duration.ofSeconds(20));
+            assertThat(reply.getTextContent()).as("回查回执 %s", historyResult.get()).isEqualTo("H20-W 当时 649 元");
+            var source = mapper.readTree(historyResult.get()).path("tasks").path(0).path("sources").path(0);
+            assertThat(source.path("tool").asText()).isEqualTo("conversation_fact_lookup");
+            assertThat(source.path("references").size()).isZero();
+            assertThat(arrivals.get()).as("回查不得调用实时商品接口").isEqualTo(2);
+        }
+        var history = next.forExpert("回查第一批第二款", true);
+        var gift = shopping.open(seed.user, session, "gift", insert(seed.user, session, "user", "给朋友挑耳机"), false);
+        gift.recall();
+        var child = gift.forExpert("买耳机", true);
+        assertThatThrownBy(history::verifyExpertRevision).isInstanceOf(ClientException.class);
+        assertThatThrownBy(() -> next.forExpert("查旧单", false)).isInstanceOf(ClientException.class);
+        assertThat(child.expertContext(true)).contains("赠礼").doesNotContain("入耳式");
+        assertThat(child.metadata(Map.of())).containsEntry("com.nageoffer.ragent/excludeInEar", false);
+    }
+
+    private McpToolBinding readBinding(McpClientWrapper client, String name) {
+        var definition = McpSchema.Tool.builder().name(name).description(name)
+                .inputSchema(new McpSchema.JsonSchema("object", Map.of(), List.of(), null, null, null)).build();
+        return new McpToolBinding(name, name, name, Map.of("type", "object", "properties", Map.of()),
+                true, false, new RemoteTool(definition, client));
+    }
+
+    private Flux<ChatResponse> answer(String text) {
+        return Flux.just(ChatResponse.builder().finishReason("stop")
+                .content(List.of(TextBlock.builder().text(text).build())).build());
     }
 
     private Flux<ChatResponse> requestTool(String name, String id, Map<String,Object> args) throws Exception {
