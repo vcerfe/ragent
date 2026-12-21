@@ -145,7 +145,7 @@ public final class TaskDispatchTool implements AgentTool {
 
     @Override
     public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
-        return AgentToolBodyTracer.trace(this, param, () -> {
+        return AgentToolBodyTracer.traceWithSpan(this, param, span -> {
             RuntimeContext parent = param.getRuntimeContext();
             ShoppingContext.Run run = ShoppingContext.from(parent);
             if (run == null || parent.getUserId() == null || parent.getUserId().isBlank()
@@ -158,12 +158,21 @@ public final class TaskDispatchTool implements AgentTool {
             try {
                 plan = ExpertPlan.parse(param.getInput(), roles.keySet());
             } catch (IllegalArgumentException e) {
+                span.setAttribute("ragent.dispatch.accepted", false);
                 return Mono.just(ToolResultBlock.error(e.getMessage()));
             }
             var facts = AgentToolExecutionFacts.from(parent);
             var stopped = ToolResultBlock.text("专家任务已停止").withState(ToolResultState.INTERRUPTED);
             if (facts != null && facts.terminationAt() != null) return Mono.just(stopped);
-            Mono<ToolResultBlock> result = plan.execute(ready -> execute(ready, parent, run, masked))
+            var trace = new DispatchTrace(span, plan);
+            Mono<ToolResultBlock> result = plan.execute(ready -> {
+                        var metrics = trace.start(ready.task());
+                        return execute(ready, parent, run, masked, metrics)
+                                .doOnNext(report -> metrics.finish(report.status()))
+                                .doOnCancel(() -> metrics.finish("interrupted"))
+                                .doOnError(error -> metrics.finish(TaskCancellation.isCancellation(error) ? "interrupted" : "failed"));
+                    })
+                    .doOnNext(trace::complete)
                     .map(reports -> ToolResultBlock.text(json(Map.of("tasks", reports)))
                             .withState(reports.stream().anyMatch(Result::completed)
                                     ? ToolResultState.SUCCESS : ToolResultState.ERROR));
@@ -172,7 +181,8 @@ public final class TaskDispatchTool implements AgentTool {
         });
     }
 
-    private Mono<Result> execute(Ready ready, RuntimeContext parent, ShoppingContext.Run run, Set<?> masked) {
+    private Mono<Result> execute(Ready ready, RuntimeContext parent, ShoppingContext.Run run, Set<?> masked,
+                                 DispatchTrace.Expert metrics) {
         var task = ready.task();
         Role role = roles.get(task.role());
         return Mono.fromCallable(() -> run.forExpert(task.demands(), role.shopping()))
@@ -195,7 +205,7 @@ public final class TaskDispatchTool implements AgentTool {
                                             + "简述查证的结论和缺失项，保留商品或订单编码，证据号用 #数字。"
                                             + "不得编造、泄露个人资料、转派或声称交易已执行。")
                                     .toolkit(tools).maxIters(6).maxRetries(retries).build(),
-                            agent -> reason(agent, context, input), ReActAgent::close)
+                            agent -> reason(agent, context, input, metrics), ReActAgent::close)
                             .publishOn(Schedulers.boundedElastic())
                             .map(text -> report(ready, child, text));
                 })
@@ -209,9 +219,10 @@ public final class TaskDispatchTool implements AgentTool {
                 });
     }
 
-    private Mono<String> reason(ReActAgent agent, RuntimeContext context, String input) {
+    private Mono<String> reason(ReActAgent agent, RuntimeContext context, String input, DispatchTrace.Expert metrics) {
         return agent.streamEvents(List.of(new UserMessage(input)), context)
                 .doOnNext(event -> {
+                    metrics.observe(event);
                     if (event instanceof ToolResultEndEvent end && end.getState() == ToolResultState.INTERRUPTED) {
                         throw new CancellationException();
                     }

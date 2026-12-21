@@ -40,15 +40,24 @@ import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.mcp.McpClientWrapper;
 import io.agentscope.core.tool.mcp.McpMeta;
 import io.agentscope.core.util.JsonUtils;
 import io.modelcontextprotocol.spec.McpSchema;
+import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.common.CompletableResultCode;
+import io.opentelemetry.sdk.trace.ReadableSpan;
+import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.SpanProcessor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
@@ -145,23 +154,6 @@ class TaskDispatchToolTest {
     }
 
     @Test
-    void refusesInvalidPlanBeforeStartingAnyWork() {
-        var tool = dispatch(snapshot());
-        for (var invalid : List.of(List.of(), List.of(task("x"), task("x")), List.of(task("x", "x")),
-                List.of(task("x", "z"), task("z", "x")), List.of(task("x"), task("y", "x", "x")),
-                List.of(task("x"), Map.of("key", "z", "role", "admin", "demands", "重设权限")),
-                List.of(Map.of("key", "z", "role", "trade_agent", "demands", "查询", "userId", "other")),
-                List.of(task("a"), task("b"), task("c"), task("d"), task("e"), task("f"), task("g")))) {
-            assertThat(tool.callAsync(request(runtime(), invalid)).block(WAIT).getState()).isEqualTo(ToolResultState.ERROR);
-        }
-        verify(run, never()).forExpert(anyString(), eq(false));
-        var props = new AgentProperties();
-        props.setExperts(Map.of("writer", new AgentProperties.Expert("越权", List.of("cancel_order"), true)));
-        assertThatThrownBy(() -> new TaskDispatchTool(model, props, (a, b) -> null))
-                .isInstanceOf(IllegalArgumentException.class);
-    }
-
-    @Test
     void requiresDeclaredBenefitsAndChecksThemBeforeCreatingExperts() {
         var tool = dispatch(snapshot());
         assertThat(tool.getDescription()).contains("优先自行执行", "至少 3 轮", "单轮并行直接调工具");
@@ -193,6 +185,23 @@ class TaskDispatchToolTest {
         assertThat(ExpertPlan.parse(plan(branch, 2, "PARALLEL_SPEEDUP"), roles).tasks()).hasSize(3);
         assertThat(ExpertPlan.parse(plan(branch, 3, "DEEP_REASONING", "PARALLEL_SPEEDUP"), roles)
                 .dispatchReasons()).hasSize(2);
+    }
+
+    @Test
+    void refusesInvalidPlanBeforeStartingAnyWork() {
+        var tool = dispatch(snapshot());
+        for (var invalid : List.of(List.of(), List.of(task("x"), task("x")), List.of(task("x", "x")),
+                List.of(task("x", "z"), task("z", "x")), List.of(task("x"), task("y", "x", "x")),
+                List.of(task("x"), Map.of("key", "z", "role", "admin", "demands", "重设权限")),
+                List.of(Map.of("key", "z", "role", "trade_agent", "demands", "查询", "userId", "other")),
+                List.of(task("a"), task("b"), task("c"), task("d"), task("e"), task("f"), task("g")))) {
+            assertThat(tool.callAsync(request(runtime(), invalid)).block(WAIT).getState()).isEqualTo(ToolResultState.ERROR);
+        }
+        verify(run, never()).forExpert(anyString(), eq(false));
+        var props = new AgentProperties();
+        props.setExperts(Map.of("writer", new AgentProperties.Expert("越权", List.of("cancel_order"), true)));
+        assertThatThrownBy(() -> new TaskDispatchTool(model, props, (a, b) -> null))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -269,6 +278,88 @@ class TaskDispatchToolTest {
 
     private Mono<McpSchema.CallToolResult> reply(String text) {
         return Mono.just(McpSchema.CallToolResult.builder().addTextContent(text).isError(false).build());
+    }
+
+    @Test
+    void mainCanQueryDirectlyAfterARejectedShallowDispatch() {
+        var snapshot = snapshot();
+        var tools = catalog.buildToolkit(snapshot);
+        tools.registerAgentTool(dispatch(snapshot));
+        when(client.callTool(eq("query_order"), anyMap(), anyMap())).thenReturn(reply("订单 " + ORDER + " 待发货"));
+        var turns = new AtomicInteger();
+        when(model.stream(anyList(), any(), any())).thenAnswer(invocation -> {
+            List<Msg> messages = invocation.getArgument(0);
+            var results = messages.stream().flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream()).toList();
+            return switch (turns.incrementAndGet()) {
+                case 1 -> call("task_dispatch", plan(List.of(task("a")), 2, "DEEP_REASONING"));
+                case 2 -> {
+                    assertThat(results).singleElement().satisfies(error -> {
+                        assertThat(error.getState()).isEqualTo(ToolResultState.ERROR);
+                        assertThat(((TextBlock) error.getOutput().get(0)).getText()).contains("至少 3 轮");
+                    });
+                    yield call("query_order", ARGS);
+                }
+                default -> answer(((TextBlock) results.get(results.size() - 1).getOutput().get(0)).getText());
+            };
+        });
+        try (var main = ReActAgent.builder().name("shop").model(model).sysPrompt(TaskDispatchTool.POLICY)
+                .toolkit(tools).build()) {
+            var answer = main.call(List.of(new UserMessage("查订单 " + ORDER)), runtime()).block(WAIT);
+            assertThat(answer.getTextContent()).contains(ORDER, "待发货");
+            verify(run, never()).forExpert(anyString(), eq(false));
+            verify(client).callTool(eq("query_order"), eq(ARGS), anyMap());
+        }
+    }
+
+    @Test
+    void tracesObservedBatchesSeparatelyFromEstimatesCallsAndFinalText() {
+        var tool = dispatch(snapshot());
+        when(client.callTool(eq("query_order"), anyMap(), anyMap())).thenReturn(reply("订单 " + ORDER));
+        var turn = new AtomicInteger();
+        when(model.stream(anyList(), any(), any())).thenAnswer(invocation -> {
+            var response = ChatResponse.builder().usage(ChatUsage.builder().inputTokens(10).outputTokens(2).build());
+            int n = turn.incrementAndGet();
+            if (n == 3) return Flux.just(response.finishReason("stop")
+                    .content(List.of(TextBlock.builder().text("订单 " + ORDER).build())).build());
+            var first = ToolUseBlock.builder().id("order-" + n).name("query_order").input(ARGS).build();
+            var second = ToolUseBlock.builder().id("more").name("query_order").input(ARGS).build();
+            return Flux.just(response.finishReason("tool_calls")
+                    .content(n == 1 ? List.of(first, second) : List.of(first)).build());
+        });
+        var processor = mock(SpanProcessor.class);
+        when(processor.isEndRequired()).thenReturn(true);
+        when(processor.shutdown()).thenReturn(CompletableResultCode.ofSuccess());
+        GlobalOpenTelemetry.resetForTest();
+        try (var provider = SdkTracerProvider.builder().addSpanProcessor(processor).build()) {
+            GlobalOpenTelemetry.set(OpenTelemetrySdk.builder().setTracerProvider(provider).build());
+            var parent = provider.get("test").spanBuilder("batch").startSpan();
+            try (var ignored = parent.makeCurrent()) {
+                var input = plan(List.of(task("a")), 3, "DEEP_REASONING");
+                var result = tool.callAsync(request(runtime(), input)).block(WAIT);
+                assertThat(result.getState()).as("%s", result.getOutput()).isEqualTo(ToolResultState.SUCCESS);
+                var ended = ArgumentCaptor.forClass(ReadableSpan.class);
+                verify(processor).onEnd(ended.capture());
+                var span = ended.getValue().toSpanData();
+                assertThat(span.getName()).isEqualTo("execute_tool task_dispatch");
+                var data = span.getAttributes();
+                assertThat(data.get(AttributeKey.stringArrayKey("ragent.dispatch.reasons"))).containsExactly("DEEP_REASONING");
+                assertThat(data.get(AttributeKey.longKey("ragent.dispatch.estimated_rounds"))).isEqualTo(3);
+                assertThat(data.get(AttributeKey.longKey("ragent.dispatch.actual_rounds"))).isEqualTo(2);
+                assertThat(data.get(AttributeKey.longKey("ragent.dispatch.expert_count"))).isOne();
+                assertThat(data.get(AttributeKey.longKey("ragent.dispatch.tool_call_count"))).isEqualTo(3);
+                assertThat(data.get(AttributeKey.longKey("ragent.dispatch.input_tokens"))).isEqualTo(30);
+                assertThat(data.get(AttributeKey.longKey("ragent.dispatch.output_tokens"))).isEqualTo(6);
+                assertThat(span.getEvents()).singleElement().satisfies(event -> {
+                    assertThat(event.getAttributes().get(AttributeKey.stringKey("status"))).isEqualTo("completed");
+                    assertThat(event.getAttributes().get(AttributeKey.longKey("execution_ms"))).isNotNegative();
+                    assertThat(event.getAttributes().toString()).doesNotContain(ORDER, "核实订单");
+                });
+            } finally {
+                parent.end();
+            }
+        } finally {
+            GlobalOpenTelemetry.resetForTest();
+        }
     }
 
     @Test

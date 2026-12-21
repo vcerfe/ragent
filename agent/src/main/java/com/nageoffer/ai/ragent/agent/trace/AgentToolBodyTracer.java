@@ -35,6 +35,7 @@ import reactor.util.context.ContextView;
 
 import java.time.Instant;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -78,11 +79,17 @@ public final class AgentToolBodyTracer {
      */
     public static Mono<ToolResultBlock> trace(AgentTool tool, ToolCallParam param,
                                               Supplier<Mono<ToolResultBlock>> body) {
+        return traceWithSpan(tool, param, ignored -> body.get());
+    }
+
+    /** 异步任务显式持有本次工具的 span，避免换线程后把指标写到父会话。 */
+    public static Mono<ToolResultBlock> traceWithSpan(AgentTool tool, ToolCallParam param,
+                                                     Function<Span, Mono<ToolResultBlock>> body) {
         return Mono.deferContextual(ctxView -> {
             RuntimeContext runtimeContext = param == null ? null : param.getRuntimeContext();
             AgentToolExecutionFacts facts = AgentToolExecutionFacts.from(runtimeContext);
             if (facts == null) {
-                return body.get();
+                return body.apply(Span.getInvalid());
             }
             String toolCallId = toolCallId(param);
             long startedAt = facts.markStarted(toolCallId);
@@ -91,7 +98,7 @@ public final class AgentToolBodyTracer {
             // 组装执行体时工具 span 是当前上下文，工具可借此把自己内部的分阶段 span 挂上来
             Mono<ToolResultBlock> execution;
             try (Scope ignored = span == null ? Scope.noop() : Context.current().with(span).makeCurrent()) {
-                execution = body.get();
+                execution = body.apply(span == null ? Span.getInvalid() : span);
             }
             return execution
                     .doOnSuccess(result -> {
