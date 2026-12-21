@@ -105,7 +105,7 @@ public class ReActAgentProvider {
                 (allowed, masked) -> toolCatalog.expertToolkit(catalog, allowed, masked)));
         ReActAgent.Builder builder = ReActAgent.builder()
                 .name(AGENT_NAME)
-                .sysPrompt(persona)
+                .sysPrompt(persona + "\n\n" + TaskDispatchTool.POLICY)
                 .model(agentChatModel)
                 .toolkit(toolkit)
                 .maxIters(agentProperties.getMaxIters())

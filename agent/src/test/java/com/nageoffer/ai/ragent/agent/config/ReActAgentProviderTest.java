@@ -30,6 +30,7 @@ import com.nageoffer.ai.ragent.agent.state.PgAgentStateStore;
 import com.nageoffer.ai.ragent.agent.tool.AgentToolBatchMiddleware;
 import com.nageoffer.ai.ragent.agent.tool.AgentToolCatalog;
 import com.nageoffer.ai.ragent.agent.tool.KnowledgeSearchTool;
+import com.nageoffer.ai.ragent.agent.tool.TaskDispatchTool;
 import com.nageoffer.ai.ragent.rag.core.intent.IntentNode;
 import com.nageoffer.ai.ragent.rag.core.intent.IntentNodeRegistry;
 import com.nageoffer.ai.ragent.agent.tool.AgentMcpClients;
@@ -296,7 +297,9 @@ class ReActAgentProviderTest {
 
         var active = provider.getAgent();
 
-        assertThat(active.agent().getSysPrompt()).isEqualTo("你是 Ragent");
+        assertThat(active.agent().getSysPrompt()).isEqualTo("你是 Ragent\n\n" + TaskDispatchTool.POLICY)
+                .contains("单干优先", "PARALLEL_SPEEDUP", "CONTEXT_ISOLATION", "DEEP_REASONING",
+                        "至少 3 轮", "一批工具", "历史报价回查", "写操作");
         assertThat(active.agent().getToolkit().getToolNames()).contains(SkillLoadTool.TOOL_NAME, "task_dispatch");
         assertThat(active.catalog().displayNameOf("task_dispatch")).isEqualTo("协调专家任务");
     }
@@ -312,7 +315,7 @@ class ReActAgentProviderTest {
 
         assertThat(active.agent().getSysPrompt()).isEqualTo("你是 Ragent\n\n" + ResidentSkillPrompt.HEADER
                 + "\n\n技能「退货办理」\n适用条件：办理退货\n\n先核对订单"
-                + "\n\n---\n\n技能「请假办理」\n适用条件：员工请假\n\n先查假期余额");
+                + "\n\n---\n\n技能「请假办理」\n适用条件：员工请假\n\n先查假期余额\n\n" + TaskDispatchTool.POLICY);
         assertThat(active.agent().getToolkit().getToolNames())
                 .contains("sales_query")
                 .doesNotContain(SkillLoadTool.TOOL_NAME);
